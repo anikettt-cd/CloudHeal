@@ -53,6 +53,7 @@ def test_successful_restart_is_verified_and_persisted(_claim):
         restart_fn=restart,
         get_status_fn=status,
         finish_fn=finish,
+        recovery_store=Mock(),
     )
 
     assert result["accepted"] is True
@@ -77,6 +78,7 @@ def test_restart_exception_keeps_outcome_unknown(_claim):
         restart_fn=restart,
         get_status_fn=status,
         finish_fn=finish,
+        recovery_store=Mock(),
     )
 
     assert result["status"] == "UNKNOWN"
@@ -99,6 +101,7 @@ def test_verification_failure_keeps_outcome_unknown(_claim):
         restart_fn=restart,
         get_status_fn=status,
         finish_fn=finish,
+        recovery_store=Mock(),
     )
 
     assert result["status"] == "UNKNOWN"
@@ -126,6 +129,7 @@ def test_degraded_deployment_is_recorded_as_failed(_claim):
         restart_fn=restart,
         get_status_fn=status,
         finish_fn=finish,
+        recovery_store=Mock(),
         verification_timeout_seconds=0,
     )
 
@@ -139,16 +143,19 @@ def test_degraded_deployment_is_recorded_as_failed(_claim):
 )
 def test_automatic_trigger_is_forwarded_to_coordinator(mock_coordinator):
     status = Mock(return_value=healthy_status())
+    store = Mock()
 
     result = execute_recovery(
         make_detection(),
         trigger="automatic",
         get_status_fn=status,
+        recovery_store=store,
     )
 
     assert result["accepted"] is False
     mock_coordinator.assert_called_once_with(
         make_detection(),
+        recovery_store=store,
         trigger="automatic",
         capacity_available=None,
         capacity_required=False,
@@ -187,6 +194,7 @@ def test_degraded_deployment_stops_verifying_at_deadline():
             restart_fn=restart,
             get_status_fn=status,
             finish_fn=finish,
+            recovery_store=Mock(),
             verification_timeout_seconds=5,
             poll_interval_seconds=2,
             sleep_fn=clock.sleep,

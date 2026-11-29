@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 from cloudheal_control_plane.infrastructure.incident_monitor import (
     get_monitor_interval,
@@ -162,9 +162,10 @@ def test_monitor_invokes_recovery_when_enabled(monkeypatch):
             pass
 
     mock_executor.assert_called_once_with(
-        result ,
+        result,
         trigger="automatic",
-        )
+        recovery_store=ANY,
+    )
 
 
 def test_monitor_does_not_recover_when_disabled(monkeypatch):

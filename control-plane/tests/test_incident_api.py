@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from fastapi.testclient import TestClient
 from kubernetes import config
@@ -139,4 +139,7 @@ def test_recovery_endpoint_executes_for_degraded_deployment():
 
     assert response.status_code == 200
     assert response.json() == recovery_result
-    mock_executor.assert_called_once_with(degraded_detection)
+    mock_executor.assert_called_once_with(
+        degraded_detection,
+        recovery_store=ANY,
+    )

@@ -8,5 +8,6 @@ dependencies = []
 [tool.uv.workspace]
 members = [
     "infrastructure/node-agent",
-    "control-plane"
+    "control-plane",
+    "cloudheal-engine",
 ]

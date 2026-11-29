@@ -1,22 +1,25 @@
-from typing import Any, Callable
+from typing import Any
 
-from cloudheal_control_plane.database import claim_recovery_attempt
-from cloudheal_control_plane.self_healing.recovery_policy import (
-    evaluate_recovery_action,
-)
+from cloudheal_engine.recovery.ports import RecoveryAttemptStore
 
 
 def coordinate_recovery(
     detection: dict[str, Any],
     action: str = "RESTART_DEPLOYMENT",
     trigger: str = "manual",
-    claim_attempt_fn: Callable = claim_recovery_attempt,
-    evaluate_policy_fn: Callable = evaluate_recovery_action,
+    *,
+    recovery_store: RecoveryAttemptStore,
+    evaluate_policy_fn=None,
     capacity_available: bool | None = None,
     capacity_required: bool = False,
     kubernetes_recovery_in_progress: bool = False,
 ) -> dict[str, Any]:
     """Validate and claim a recovery attempt without executing remediation."""
+
+    if evaluate_policy_fn is None:
+        from cloudheal_engine.policies.recovery_policy import evaluate_recovery_action
+
+        evaluate_policy_fn = evaluate_recovery_action
 
     if not isinstance(detection, dict):
         return {
@@ -74,9 +77,9 @@ def coordinate_recovery(
             "reason_code": "INVALID_INCIDENT_ID",
         }
 
-    claim = claim_attempt_fn(
-    incident_id=incident_id,
-    action=action,
+    claim = recovery_store.claim_recovery_attempt(
+        incident_id=incident_id,
+        action=action,
         details={
             "namespace": namespace,
             "deployment": deployment_name,

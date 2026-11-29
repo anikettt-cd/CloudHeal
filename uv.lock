@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 members = [
     "cloudheal",
     "cloudheal-control-plane",
+    "cloudheal-engine",
     "cloudheal-node-agent",
 ]
 
@@ -418,6 +419,7 @@ name = "cloudheal-control-plane"
 version = "0.1.0"
 source = { editable = "control-plane" }
 dependencies = [
+    { name = "cloudheal-engine" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "kubernetes" },
@@ -432,12 +434,32 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cloudheal-engine", editable = "cloudheal-engine" },
     { name = "fastapi", specifier = ">=0.142.2" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "kubernetes", specifier = ">=37.0.1" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "uvicorn", specifier = ">=0.54.0" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=9.1.1" }]
+
+[[package]]
+name = "cloudheal-engine"
+version = "0.1.0"
+source = { editable = "cloudheal-engine" }
+dependencies = [
+    { name = "pydantic" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pydantic", specifier = ">=2.13.5" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.1.1" }]

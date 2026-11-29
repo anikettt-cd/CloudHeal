@@ -9,6 +9,7 @@ from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
     get_deployment_status,
 )
 
+from cloudheal_control_plane.persistence import recovery_attempt_store
 from cloudheal_control_plane.self_healing.recovery_executor import (
     execute_recovery,
 )
@@ -160,6 +161,7 @@ async def incident_monitor_loop() -> None:
                                     execute_recovery,
                                     result,
                                     trigger="automatic",
+                                    recovery_store=recovery_attempt_store,
                                 )
 
                                 logger.info(

@@ -24,6 +24,7 @@ from cloudheal_control_plane.infrastructure.incident_detector import (
 from cloudheal_control_plane.infrastructure.incident_monitor import (
     incident_monitor_loop,
 )
+from cloudheal_control_plane.persistence import recovery_attempt_store
 from cloudheal_control_plane.self_healing.recovery_executor import execute_recovery
 from cloudheal_control_plane.self_healing.recovery_reconciler import (
     reconcile_recovery_attempts,
@@ -387,7 +388,10 @@ def recover_deployment(namespace: str, name: str):
                 detail="Deployment is healthy; recovery was not started",
             )
 
-        result = execute_recovery(detection)
+        result = execute_recovery(
+            detection,
+            recovery_store=recovery_attempt_store,
+        )
 
         if not result.get("accepted"):
             raise HTTPException(

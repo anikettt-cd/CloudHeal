@@ -1,6 +1,6 @@
 import pytest
 
-from cloudheal_control_plane.self_healing.recovery_policy import (
+from cloudheal_engine.policies.recovery_policy import (
     evaluate_recovery_action,
 )
 

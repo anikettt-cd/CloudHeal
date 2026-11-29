@@ -9,9 +9,8 @@ from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
     get_deployment_status,
     is_kubernetes_rollout_in_progress,
 )
-from cloudheal_control_plane.self_healing.recovery_coordinator import (
-    coordinate_recovery,
-)
+from cloudheal_engine.recovery.coordinator import coordinate_recovery
+from cloudheal_engine.recovery.ports import RecoveryAttemptStore
 
 
 def execute_recovery(
@@ -27,6 +26,8 @@ def execute_recovery(
     capacity_available: bool | None = None,
     capacity_required: bool = False,
     is_rollout_in_progress_fn: Callable = is_kubernetes_rollout_in_progress,
+    *,
+    recovery_store: RecoveryAttemptStore,
 ) -> dict[str, Any]:
     """Claim, execute, verify, and persist one approved recovery attempt."""
 
@@ -47,6 +48,7 @@ def execute_recovery(
 
     claim = coordinate_recovery(
         detection,
+        recovery_store=recovery_store,
         trigger=trigger,
         capacity_available=capacity_available,
         capacity_required=capacity_required,

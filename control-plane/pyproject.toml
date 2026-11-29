@@ -9,6 +9,7 @@ dependencies = [
     "pydantic>=2.13.5",
     "httpx>=0.28.1",
     "kubernetes>=37.0.1",
+    "cloudheal-engine",
 ]
 
 [project.scripts]
@@ -22,3 +23,6 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.1.1",
 ]
+
+[tool.uv.sources]
+cloudheal-engine = { workspace = true }
