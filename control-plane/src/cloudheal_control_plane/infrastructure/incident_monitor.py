@@ -2,11 +2,8 @@ import asyncio
 import logging
 import os
 
-from cloudheal_control_plane.self_healing.detector import (
+from cloudheal_control_plane.infrastructure.incident_detector import (
     detect_deployment_incident,
-)
-from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
-    get_deployment_status,
 )
 
 from cloudheal_control_plane.persistence import recovery_attempt_store
@@ -115,7 +112,6 @@ async def incident_monitor_loop() -> None:
                         detect_deployment_incident,
                         namespace,
                         deployment_name,
-                        get_deployment_status
                     )
 
                     logger.warning(

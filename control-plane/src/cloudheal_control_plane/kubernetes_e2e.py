@@ -16,8 +16,8 @@ import httpx
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
-from cloudheal_control_plane.infrastructure import kubernetes_adapter
-from cloudheal_control_plane.infrastructure import kubernetes_deployments
+from cloudheal_control_plane.providers.kubernetes import adapter as kubernetes_adapter
+from cloudheal_control_plane.providers.kubernetes import deployments as kubernetes_deployments
 
 
 PROTECTED_NAMESPACES = {

@@ -1,22 +1,16 @@
 from datetime import UTC, datetime
 from typing import Callable
 
-from cloudheal_control_plane.database import (
-    observe_incident,
-    record_event,
-    resolve_incident,
-)
-
 
 def detect_deployment_incident(
     namespace: str,
     deployment_name: str,
     get_deployment_status: Callable[[str, str], dict],
-    observe_incident_fn: Callable = observe_incident,
-    record_event_fn: Callable = record_event,
-    resolve_incident_fn: Callable = resolve_incident,
+    observe_incident_fn: Callable[..., dict | None],
+    record_event_fn: Callable[..., object],
+    resolve_incident_fn: Callable[..., dict | None],
 ) -> dict:
-    """Detect deployment degradation independently of the infrastructure provider."""
+    """Detect deployment degradation independently of infrastructure and persistence."""
 
     observed_at = datetime.now(UTC).isoformat()
 

@@ -3,18 +3,18 @@ from cloudheal_control_plane.database import (
     record_event,
     resolve_incident,
 )
-from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
+from cloudheal_control_plane.providers.kubernetes.adapter import (
     get_deployment_status,
 )
-from cloudheal_control_plane.self_healing.detector import (
+from cloudheal_engine.detection.deployment_detector import (
     detect_deployment_incident as _detect_deployment_incident,
 )
+
 
 def detect_deployment_incident(
     namespace: str,
     deployment_name: str,
 ) -> dict:
-
     return _detect_deployment_incident(
         namespace=namespace,
         deployment_name=deployment_name,

@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, status
 from cloudheal_control_plane.database import initialize_database, list_incident_history
 from kubernetes.client.rest import ApiException
 from kubernetes import config
-from cloudheal_control_plane.infrastructure.kubernetes_discovery import (
+from cloudheal_control_plane.providers.kubernetes.discovery import (
     KubernetesAuthenticationError,
     KubernetesAuthorizationError,
     KubernetesConfigurationError,
@@ -30,10 +30,10 @@ from cloudheal_control_plane.self_healing.recovery_reconciler import (
     reconcile_recovery_attempts,
 )
 
-from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
+from cloudheal_control_plane.providers.kubernetes.adapter import (
     get_deployment_status,
 )
-from cloudheal_control_plane.infrastructure.kubernetes_discovery import (
+from cloudheal_control_plane.providers.kubernetes.discovery import (
     check_api_connectivity,
     discover_kubernetes_cluster,
     list_deployments as list_k8s_deployments,
@@ -43,7 +43,7 @@ from cloudheal_control_plane.infrastructure.kubernetes_discovery import (
     list_pods as list_k8s_pods,
     get_kubernetes_version,
 )
-from cloudheal_control_plane.infrastructure.kubernetes_deployments import (
+from cloudheal_control_plane.providers.kubernetes.deployments import (
     create_deployment as create_k8s_deployment,
     create_service as create_k8s_service,
     delete_deployment as delete_k8s_deployment,

@@ -1,0 +1,233 @@
+from cloudheal_engine.recovery.executor import execute_recovery
+
+
+DETECTION = {
+    "namespace": "production",
+    "deployment": "api",
+    "incident": {
+        "incident_id": 101,
+        "status": "OPEN",
+        "classification": "DEPLOYMENT_DEGRADED",
+        "evidence": {"reasons": ["READY_REPLICAS_BELOW_DESIRED"]},
+    },
+}
+
+
+HEALTHY_STATUS = {
+    "desired_replicas": 2,
+    "ready_replicas": 2,
+    "available_replicas": 2,
+    "pods": [
+        {"name": "api-1", "ready": True, "phase": "Running"},
+        {"name": "api-2", "ready": True, "phase": "Running"},
+    ],
+}
+
+
+DEGRADED_STATUS = {
+    "desired_replicas": 2,
+    "ready_replicas": 1,
+    "available_replicas": 1,
+    "pods": [
+        {"name": "api-1", "ready": True, "phase": "Running"},
+        {"name": "api-2", "ready": False, "phase": "Pending"},
+    ],
+}
+
+
+class FakeRecoveryStore:
+    pass
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def accepted_coordinator(detection, **kwargs):
+    return {
+        "accepted": True,
+        "stage": "CLAIMED",
+        "reason_code": "RECOVERY_ATTEMPT_CLAIMED",
+        "attempt_id": 501,
+        "incident_id": 101,
+        "action": "RESTART_DEPLOYMENT",
+        "status": "IN_PROGRESS",
+        "execution_started": False,
+    }
+
+
+def rejected_coordinator(detection, **kwargs):
+    return {
+        "accepted": False,
+        "stage": "POLICY",
+        "reason_code": "KUBERNETES_RECOVERY_IN_PROGRESS",
+    }
+
+
+def execute_with(
+    *,
+    get_status_fn,
+    restart_fn=lambda namespace, deployment: {"restarted": True},
+    finish_fn=lambda **kwargs: {"saved": True},
+    coordinator_fn=accepted_coordinator,
+    rollout_fn=lambda status: False,
+    clock=None,
+    timeout=10.0,
+    poll_interval=2.0,
+):
+    clock = clock or FakeClock()
+
+    return execute_recovery(
+        detection=DETECTION,
+        restart_fn=restart_fn,
+        get_status_fn=get_status_fn,
+        finish_fn=finish_fn,
+        is_rollout_in_progress_fn=rollout_fn,
+        recovery_store=FakeRecoveryStore(),
+        coordinate_recovery_fn=coordinator_fn,
+        verification_timeout_seconds=timeout,
+        poll_interval_seconds=poll_interval,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+    )
+
+
+def test_preflight_rollout_is_forwarded_to_coordinator():
+    coordinator_calls = []
+
+    def coordinator(detection, **kwargs):
+        coordinator_calls.append(kwargs)
+        return rejected_coordinator(detection)
+
+    result = execute_with(
+        get_status_fn=lambda namespace, deployment: HEALTHY_STATUS,
+        coordinator_fn=coordinator,
+        rollout_fn=lambda status: True,
+    )
+
+    assert result["accepted"] is False
+    assert result["reason_code"] == "KUBERNETES_RECOVERY_IN_PROGRESS"
+    assert coordinator_calls[0]["kubernetes_recovery_in_progress"] is True
+
+
+def test_preflight_status_error_conservatively_blocks_recovery():
+    coordinator_calls = []
+
+    def get_status(namespace, deployment):
+        raise RuntimeError("Kubernetes API unavailable")
+
+    def coordinator(detection, **kwargs):
+        coordinator_calls.append(kwargs)
+        return rejected_coordinator(detection)
+
+    result = execute_with(
+        get_status_fn=get_status,
+        coordinator_fn=coordinator,
+    )
+
+    assert result["accepted"] is False
+    assert coordinator_calls[0]["kubernetes_recovery_in_progress"] is True
+
+
+def test_rejected_claim_does_not_execute_or_finalize_recovery():
+    restart_calls = []
+    finish_calls = []
+
+    result = execute_with(
+        get_status_fn=lambda namespace, deployment: HEALTHY_STATUS,
+        restart_fn=lambda *args: restart_calls.append(args),
+        finish_fn=lambda **kwargs: finish_calls.append(kwargs),
+        coordinator_fn=rejected_coordinator,
+    )
+
+    assert result["accepted"] is False
+    assert restart_calls == []
+    assert finish_calls == []
+
+
+def test_restart_exception_finishes_attempt_as_unknown():
+    finish_calls = []
+
+    def restart(namespace, deployment):
+        raise RuntimeError("Restart request failed")
+
+    result = execute_with(
+        get_status_fn=lambda namespace, deployment: HEALTHY_STATUS,
+        restart_fn=restart,
+        finish_fn=lambda **kwargs: finish_calls.append(kwargs),
+    )
+
+    assert result["status"] == "UNKNOWN"
+    assert result["stage"] == "EXECUTION"
+    assert result["reason_code"] == "RESTART_OUTCOME_UNCERTAIN"
+    assert result["execution_started"] is False
+    assert finish_calls[0]["status"] == "UNKNOWN"
+    assert finish_calls[0]["reason_code"] == "RESTART_OUTCOME_UNCERTAIN"
+
+
+def test_healthy_deployment_finishes_attempt_as_succeeded():
+    finish_calls = []
+    restart_calls = []
+
+    result = execute_with(
+        get_status_fn=lambda namespace, deployment: HEALTHY_STATUS,
+        restart_fn=lambda *args: restart_calls.append(args) or {"restarted": True},
+        finish_fn=lambda **kwargs: finish_calls.append(kwargs) or {"saved": True},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert result["stage"] == "VERIFICATION"
+    assert result["reason_code"] == "DEPLOYMENT_HEALTHY_AFTER_RESTART"
+    assert len(restart_calls) == 1
+    assert finish_calls[0]["status"] == "SUCCEEDED"
+
+
+def test_post_restart_verification_error_finishes_attempt_as_unknown():
+    status_calls = []
+    finish_calls = []
+
+    def get_status(namespace, deployment):
+        status_calls.append((namespace, deployment))
+        if len(status_calls) == 1:
+            return HEALTHY_STATUS
+        raise RuntimeError("Kubernetes API unavailable")
+
+    result = execute_with(
+        get_status_fn=get_status,
+        finish_fn=lambda **kwargs: finish_calls.append(kwargs),
+    )
+
+    assert result["status"] == "UNKNOWN"
+    assert result["reason_code"] == "POST_RESTART_VERIFICATION_UNAVAILABLE"
+    assert finish_calls[0]["status"] == "UNKNOWN"
+
+
+def test_degraded_deployment_times_out_and_finishes_as_failed():
+    clock = FakeClock()
+    status_calls = []
+    finish_calls = []
+
+    def get_status(namespace, deployment):
+        status_calls.append((namespace, deployment))
+        return DEGRADED_STATUS
+
+    result = execute_with(
+        get_status_fn=get_status,
+        finish_fn=lambda **kwargs: finish_calls.append(kwargs),
+        clock=clock,
+        timeout=5.0,
+        poll_interval=2.0,
+    )
+
+    assert result["status"] == "FAILED"
+    assert result["reason_code"] == "DEPLOYMENT_STILL_DEGRADED"
+    assert clock.now == 5.0
+    assert len(status_calls) == 5
+    assert finish_calls[0]["status"] == "FAILED"

@@ -6,9 +6,6 @@ from cloudheal_control_plane.infrastructure.incident_monitor import (
     get_monitor_targets,
     incident_monitor_loop,
 )
-from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
-    get_deployment_status,
-)
 
 
 def test_monitor_targets_are_read_from_environment(monkeypatch):
@@ -69,7 +66,7 @@ def test_monitor_continues_after_one_target_fails(monkeypatch):
     )
     monkeypatch.setenv("CLOUDHEAL_MONITOR_INTERVAL_SECONDS", "15")
 
-    def fake_detector(namespace, deployment_name, get_deployment_status):
+    def fake_detector(namespace, deployment_name):
         if deployment_name == "broken-app":
             raise RuntimeError("Simulated Kubernetes API failure")
 
@@ -96,16 +93,8 @@ def test_monitor_continues_after_one_target_fails(monkeypatch):
             pass
 
     assert mock_detector.call_count == 2
-    mock_detector.assert_any_call(
-    "default",
-    "broken-app",
-    get_deployment_status,
-    )
-    mock_detector.assert_any_call(
-    "default",
-    "healthy-app",
-    get_deployment_status,
-    )
+    mock_detector.assert_any_call("default", "broken-app")
+    mock_detector.assert_any_call("default", "healthy-app")
 
 def test_auto_recovery_is_disabled_by_default(monkeypatch):
     monkeypatch.delenv(
