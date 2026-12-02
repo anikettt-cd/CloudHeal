@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CloudHeal Video</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background: #101522;
+            color: #fff;
+            font-family: Arial, sans-serif;
+        }
+        header {
+            padding: 22px 7%;
+            background: #171f30;
+            border-bottom: 1px solid #29344a;
+        }
+        header h1 { margin: 0; font-size: 25px; }
+        header span { color: #55d6be; }
+        main {
+            max-width: 1000px;
+            margin: 55px auto;
+            padding: 0 20px;
+        }
+        h2 { font-size: 28px; }
+        p { color: #aab5c8; line-height: 1.6; }
+        video {
+            width: 100%;
+            display: block;
+            margin-top: 25px;
+            background: #000;
+            border-radius: 12px;
+            border: 1px solid #29344a;
+        }
+        .status {
+            margin-top: 20px;
+            padding: 15px;
+            background: #171f30;
+            border-radius: 8px;
+            color: #55d6be;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Cloud<span>Heal</span> Video</h1>
+    </header>
+
+    <main>
+        <h2>Private Cloud Streaming Test</h2>
+        <p>
+            A video streaming application running on the CloudHeal
+            multi-node Kubernetes cluster.
+        </p>
+
+        <video controls playsinline preload="metadata">
+            <source
+                src="https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+                type="video/mp4">
+            Your browser does not support HTML5 video.
+        </video>
+
+        <div class="status">
+            Application: Online | Platform: CloudHeal Kubernetes
+        </div>
+    </main>
+</body>
+</html>
