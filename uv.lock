@@ -5,6 +5,7 @@ requires-python = ">=3.11"
 [manifest]
 members = [
     "cloudheal",
+    "cloudheal-ai",
     "cloudheal-control-plane",
     "cloudheal-engine",
     "cloudheal-node-agent",
@@ -413,6 +414,25 @@ wheels = [
 name = "cloudheal"
 version = "0.1.0"
 source = { virtual = "." }
+
+[[package]]
+name = "cloudheal-ai"
+version = "0.1.0"
+source = { editable = "cloudheal-ai" }
+dependencies = [
+    { name = "pydantic" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pydantic", specifier = ">=2.13.5" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=9.1.1" }]
 
 [[package]]
 name = "cloudheal-control-plane"

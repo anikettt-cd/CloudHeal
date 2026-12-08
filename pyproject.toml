@@ -10,4 +10,5 @@ members = [
     "infrastructure/node-agent",
     "control-plane",
     "cloudheal-engine",
+    "cloudheal-ai",
 ]
