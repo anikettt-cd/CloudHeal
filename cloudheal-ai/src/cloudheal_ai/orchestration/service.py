@@ -6,11 +6,15 @@ from cloudheal_ai.orchestration.models import (
     IncidentOrchestrationStatus,
 )
 from cloudheal_ai.planning.models import RemediationProposal
+from cloudheal_ai.planning.service import (
+    MINIMUM_PLANNING_CONFIDENCE,
+    PlanningReasonCode,
+    PlanningStatus,
+    RemediationPlanner,
+)
 from cloudheal_ai.exceptions import (
     InvalidIncidentContextError,
     InvalidDiagnosisError,
-    InvalidRemediationProposalError,
-    ResourceTargetMismatchError,
 )
 
 
@@ -36,66 +40,36 @@ class IncidentOrchestrator:
                 "LLM provider must return a DiagnosisResult"
             )
 
-        if diagnosis.confidence < 0.5:
+        if diagnosis.confidence < MINIMUM_PLANNING_CONFIDENCE:
             return IncidentOrchestrationResult(
                 status=IncidentOrchestrationStatus.PLANNING_SKIPPED,
                 diagnosis=diagnosis,
-                reason_code="LOW_CONFIDENCE_DIAGNOSIS",
+                reason_code=PlanningReasonCode.LOW_CONFIDENCE_DIAGNOSIS,
             )
 
-        proposal = await self._provider.generate_remediation(
-            context,
-            diagnosis,
-        )
+        planning_result = await RemediationPlanner(
+            self._provider
+        ).plan(context, diagnosis)
 
-        if not isinstance(proposal, RemediationProposal):
-            raise InvalidRemediationProposalError(
-                "LLM provider must return a RemediationProposal"
-            )
-
-        if proposal.target_resource_key != context.resource_key:
-            raise ResourceTargetMismatchError(
-                "Remediation proposal target does not match incident resource"
-            )
-
-        if proposal.action is None:
-            return IncidentOrchestrationResult(
-                status=IncidentOrchestrationStatus.NO_ACTION,
-                diagnosis=diagnosis,
-                proposal=proposal,
-                reason_code="NO_ACTION_RECOMMENDED",
+        if planning_result.status == PlanningStatus.RESTART_RECOMMENDED:
+            status = IncidentOrchestrationStatus.DIAGNOSIS_AND_PROPOSAL
+        elif planning_result.status == PlanningStatus.NO_ACTION:
+            status = IncidentOrchestrationStatus.NO_ACTION
+        else:
+            raise ValueError(
+                "Unsupported RemediationPlanner planning status"
             )
 
         return IncidentOrchestrationResult(
-            status=IncidentOrchestrationStatus.DIAGNOSIS_AND_PROPOSAL,
+            status=status,
             diagnosis=diagnosis,
-            proposal=proposal,
+            proposal=planning_result.proposal,
+            reason_code=planning_result.reason_code,
         )
 
     async def analyze_incident(
         self,
         context: IncidentContext,
-    ) -> tuple[DiagnosisResult, RemediationProposal]:
-        diagnosis = await self._provider.generate_diagnosis(context)
-
-        if not isinstance(diagnosis, DiagnosisResult):
-            raise TypeError(
-                "LLM provider must return a DiagnosisResult"
-            )
-
-        proposal = await self._provider.generate_remediation(
-            context,
-            diagnosis,
-        )
-
-        if not isinstance(proposal, RemediationProposal):
-            raise TypeError(
-                "LLM provider must return a RemediationProposal"
-            )
-
-        if proposal.target_resource_key != context.resource_key:
-            raise ValueError(
-                "Remediation proposal target does not match incident resource"
-            )
-
-        return diagnosis, proposal
+    ) -> IncidentOrchestrationResult:
+        """Compatibility wrapper around the consolidated workflow."""
+        return await self.run(context)

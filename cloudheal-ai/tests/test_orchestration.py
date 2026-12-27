@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from pydantic import ValidationError
 
 from cloudheal_ai.exceptions import (
     InvalidDiagnosisError,
@@ -9,14 +10,20 @@ from cloudheal_ai.exceptions import (
     ProviderUnavailableError,
     ResourceTargetMismatchError,
 )
-from cloudheal_ai.diagnosis.context import IncidentContext
+from cloudheal_ai.diagnosis.context import IncidentContext, KubernetesEvidence
 from cloudheal_ai.diagnosis.models import DiagnosisResult
 from cloudheal_ai.llm.providers.base import LLMProvider
 from cloudheal_ai.orchestration.service import IncidentOrchestrator
 from cloudheal_ai.orchestration.models import (
     IncidentOrchestrationStatus,
+    IncidentOrchestrationResult,
 )
-from cloudheal_ai.planning.models import RemediationProposal
+from cloudheal_ai.planning.models import (
+    EvidenceReference,
+    RemediationProposal,
+    RestartJustification,
+)
+from cloudheal_ai.planning.service import PlanningReasonCode
 
 
 RESOURCE_KEY = "kubernetes:deployment:default:api"
@@ -50,6 +57,20 @@ class FakeLLMProvider:
             rationale="A restart may restore healthy replicas",
             confidence=0.7,
             expected_outcome="Deployment returns to a healthy state",
+            safety_considerations=[
+                "Human review is required.",
+            ],
+            restart_justification=RestartJustification.REPLICA_DEGRADATION,
+            evidence_references=[
+                EvidenceReference(
+                    source="kubernetes.deployment",
+                    key="desired_replicas",
+                ),
+                EvidenceReference(
+                    source="kubernetes.deployment",
+                    key="ready_replicas",
+                ),
+            ],
         )
 
 
@@ -59,7 +80,19 @@ def make_context() -> IncidentContext:
         resource_key=RESOURCE_KEY,
         status="OPEN",
         classification="DEPLOYMENT_DEGRADED",
-        evidence={"reasons": ["NO_READY_REPLICAS"]},
+        evidence={
+            "reasons": ["NO_READY_REPLICAS"],
+            "desired_replicas": 3,
+            "ready_replicas": 1,
+            "available_replicas": 1,
+        },
+        kubernetes=KubernetesEvidence(
+            deployment={
+                "desired_replicas": 3,
+                "ready_replicas": 1,
+                "available_replicas": 1,
+            }
+        ),
     )
 
 
@@ -67,14 +100,15 @@ def test_orchestrator_runs_diagnosis_before_remediation():
     provider = FakeLLMProvider()
     orchestrator = IncidentOrchestrator(provider)
 
-    diagnosis, proposal = asyncio.run(
-        orchestrator.analyze_incident(make_context())
+    result = asyncio.run(
+        orchestrator.run(make_context())
     )
 
     assert provider.calls == ["diagnosis", "remediation"]
-    assert isinstance(diagnosis, DiagnosisResult)
-    assert isinstance(proposal, RemediationProposal)
-    assert proposal.target_resource_key == RESOURCE_KEY
+    assert result.status == IncidentOrchestrationStatus.DIAGNOSIS_AND_PROPOSAL
+    assert isinstance(result.diagnosis, DiagnosisResult)
+    assert isinstance(result.proposal, RemediationProposal)
+    assert result.proposal.target_resource_key == RESOURCE_KEY
 
 
 def test_orchestrator_rejects_mismatched_proposal_target():
@@ -83,8 +117,8 @@ def test_orchestrator_rejects_mismatched_proposal_target():
     )
     orchestrator = IncidentOrchestrator(provider)
 
-    with pytest.raises(ValueError, match="target does not match"):
-        asyncio.run(orchestrator.analyze_incident(make_context()))
+    with pytest.raises(ResourceTargetMismatchError, match="target does not match"):
+        asyncio.run(orchestrator.run(make_context()))
 
     assert provider.calls == ["diagnosis", "remediation"]
 
@@ -109,7 +143,7 @@ def test_orchestrator_rejects_invalid_diagnosis_type():
     provider = InvalidDiagnosisProvider()
     orchestrator = IncidentOrchestrator(provider)
 
-    with pytest.raises(TypeError, match="must return a DiagnosisResult"):
+    with pytest.raises(InvalidDiagnosisError, match="must return a DiagnosisResult"):
         asyncio.run(orchestrator.analyze_incident(make_context()))
 
     assert provider.calls == ["diagnosis"]
@@ -119,7 +153,7 @@ def test_orchestrator_rejects_invalid_remediation_type():
     provider = InvalidRemediationProvider()
     orchestrator = IncidentOrchestrator(provider)
 
-    with pytest.raises(TypeError, match="must return a RemediationProposal"):
+    with pytest.raises(InvalidRemediationProposalError, match="must return a RemediationProposal"):
         asyncio.run(orchestrator.analyze_incident(make_context()))
 
     assert provider.calls == ["diagnosis", "remediation"]
@@ -276,3 +310,146 @@ def test_unexpected_provider_exception_is_not_swallowed():
 
     with pytest.raises(RuntimeError, match="unexpected provider failure"):
         asyncio.run(IncidentOrchestrator(UnexpectedProvider()).run(make_context()))
+
+
+def test_analyze_incident_uses_consolidated_workflow():
+    provider = FakeLLMProvider()
+    result = asyncio.run(
+        IncidentOrchestrator(provider).analyze_incident(make_context())
+    )
+
+    assert isinstance(result, IncidentOrchestrationResult)
+    assert result.status == IncidentOrchestrationStatus.DIAGNOSIS_AND_PROPOSAL
+    assert provider.calls == ["diagnosis", "remediation"]
+
+
+def test_analyze_incident_reports_no_action():
+    provider = FakeLLMProvider()
+
+    async def no_action(
+        context: IncidentContext,
+        diagnosis: DiagnosisResult,
+    ):
+        provider.calls.append("remediation")
+        return RemediationProposal(
+            target_resource_key=context.resource_key,
+            action=None,
+            rationale="Additional evidence is required.",
+            confidence=0.4,
+            expected_outcome="Do not change the deployment.",
+        )
+
+    provider.generate_remediation = no_action
+    result = asyncio.run(
+        IncidentOrchestrator(provider).analyze_incident(make_context())
+    )
+
+    assert result.status == IncidentOrchestrationStatus.NO_ACTION
+    assert result.proposal is not None
+    assert result.proposal.action is None
+
+
+def test_analyze_incident_reports_planning_skipped():
+    class LowConfidenceProvider(FakeLLMProvider):
+        async def generate_diagnosis(self, context: IncidentContext):
+            self.calls.append("diagnosis")
+            return DiagnosisResult(
+                summary="Insufficient evidence",
+                suspected_root_cause="Unknown",
+                confidence=0.3,
+            )
+
+    result = asyncio.run(
+        IncidentOrchestrator(
+            LowConfidenceProvider()
+        ).analyze_incident(make_context())
+    )
+
+    assert result.status == IncidentOrchestrationStatus.PLANNING_SKIPPED
+    assert result.proposal is None
+    assert result.reason_code == "LOW_CONFIDENCE_DIAGNOSIS"
+
+
+def test_orchestration_result_rejects_restart_under_no_action():
+    diagnosis = DiagnosisResult(
+        summary="Deployment degraded",
+        suspected_root_cause="Pods are not ready",
+        confidence=0.8,
+    )
+    proposal = RemediationProposal(
+        target_resource_key=RESOURCE_KEY,
+        action="RESTART_DEPLOYMENT",
+        rationale="Restart the deployment.",
+        confidence=0.7,
+        expected_outcome="Replicas recover.",
+        restart_justification="REPLICA_DEGRADATION",
+        evidence_references=[
+            EvidenceReference(
+                source="kubernetes.deployment",
+                key="desired_replicas",
+            )
+        ],
+    )
+
+    with pytest.raises(ValidationError):
+        IncidentOrchestrationResult(
+            status=IncidentOrchestrationStatus.NO_ACTION,
+            diagnosis=diagnosis,
+            proposal=proposal,
+            reason_code=PlanningReasonCode.NO_ACTION_RECOMMENDED,
+        )
+
+
+def test_orchestration_result_requires_restart_proposal():
+    diagnosis = DiagnosisResult(
+        summary="Deployment degraded",
+        suspected_root_cause="Pods are not ready",
+        confidence=0.8,
+    )
+
+    with pytest.raises(ValidationError):
+        IncidentOrchestrationResult(
+            status=IncidentOrchestrationStatus.DIAGNOSIS_AND_PROPOSAL,
+            diagnosis=diagnosis,
+            proposal=None,
+            reason_code=PlanningReasonCode.RESTART_DEPLOYMENT_RECOMMENDED,
+        )
+
+
+def test_orchestration_planning_skipped_requires_reason():
+    diagnosis = DiagnosisResult(
+        summary="Insufficient evidence",
+        suspected_root_cause="Unknown",
+        confidence=0.3,
+    )
+
+    with pytest.raises(ValidationError):
+        IncidentOrchestrationResult(
+            status=IncidentOrchestrationStatus.PLANNING_SKIPPED,
+            diagnosis=diagnosis,
+            proposal=None,
+            reason_code=PlanningReasonCode.NO_ACTION_RECOMMENDED,
+        )
+
+
+def test_orchestration_accepts_plain_string_reason_codes():
+    diagnosis = DiagnosisResult(
+        summary="Insufficient evidence",
+        suspected_root_cause="Unknown",
+        confidence=0.3,
+    )
+    skipped = IncidentOrchestrationResult(
+        status=IncidentOrchestrationStatus.PLANNING_SKIPPED,
+        diagnosis=diagnosis,
+        proposal=None,
+        reason_code="LOW_CONFIDENCE_DIAGNOSIS",
+    )
+    no_action = IncidentOrchestrationResult(
+        status=IncidentOrchestrationStatus.NO_ACTION,
+        diagnosis=diagnosis,
+        proposal=None,
+        reason_code="NO_ACTION_RECOMMENDED",
+    )
+
+    assert skipped.reason_code == "LOW_CONFIDENCE_DIAGNOSIS"
+    assert no_action.reason_code == "NO_ACTION_RECOMMENDED"
