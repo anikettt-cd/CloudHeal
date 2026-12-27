@@ -35,6 +35,21 @@ def test_linux_uses_root_filesystem(monkeypatch):
     assert result["disk"].total_bytes == 10000
 
 
+def test_cpu_sampling_is_non_blocking(monkeypatch):
+    disk_calls = mock_metrics(monkeypatch)
+    monkeypatch.setattr(system.platform, "system", lambda: "Linux")
+    seen_intervals = []
+    monkeypatch.setattr(
+        system.psutil,
+        "cpu_percent",
+        lambda interval: seen_intervals.append(interval) or 12.5,
+    )
+
+    system.get_system_info()
+
+    assert seen_intervals == [None]
+
+
 def test_windows_uses_system_drive_root(monkeypatch):
     disk_calls = mock_metrics(monkeypatch)
     monkeypatch.setattr(system.platform, "system", lambda: "Windows")

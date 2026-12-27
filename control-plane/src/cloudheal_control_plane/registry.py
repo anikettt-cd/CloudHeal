@@ -58,7 +58,11 @@ def _save_node(node: NodeRecord) -> None:
                 status = excluded.status,
                 last_seen = excluded.last_seen,
                 system_info = excluded.system_info,
-                runtime_info = excluded.runtime_info
+                runtime_info = CASE
+                    WHEN excluded.runtime_info = '{}'
+                    THEN nodes.runtime_info
+                    ELSE excluded.runtime_info
+                END
             """,
             (
                 node.node_id,
@@ -119,7 +123,11 @@ def register_node(node: NodeRecord) -> NodeRecord:
                 status = excluded.status,
                 last_seen = excluded.last_seen,
                 system_info = excluded.system_info,
-                runtime_info = excluded.runtime_info
+                runtime_info = CASE
+                    WHEN excluded.runtime_info = '{}'
+                    THEN nodes.runtime_info
+                    ELSE excluded.runtime_info
+                END
             """,
             (
                 node.node_id,
@@ -255,7 +263,11 @@ def heartbeat_node(
             SET last_seen = ?,
                 status = 'healthy',
                 system_info = ?,
-                runtime_info = ?
+                runtime_info = CASE
+                    WHEN ? = '{}'
+                    THEN runtime_info
+                    ELSE ?
+                END
             WHERE node_id = ?
             """,
             (
@@ -264,6 +276,11 @@ def heartbeat_node(
                     system_info
                     if system_info is not None
                     else json.loads(row["system_info"])
+                ),
+                json.dumps(
+                    runtime_info
+                    if runtime_info is not None
+                    else json.loads(row["runtime_info"])
                 ),
                 json.dumps(
                     runtime_info

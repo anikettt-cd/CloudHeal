@@ -371,3 +371,160 @@ def test_register_node_conflict_returns_409():
     assert response.status_code == 409
     assert "already owns" in response.json()["detail"]
 
+
+def test_empty_runtime_info_does_not_replace_legacy_registration_value():
+    node = make_node()
+    register_node(node)
+
+    updated = NodeRecord(
+        node_id=node.node_id,
+        hostname=node.hostname,
+        address=node.address,
+        system_info={"cpu_count": 8},
+        runtime_info={},
+    )
+    register_node(updated)
+
+    stored = get_node(node.node_id)
+
+    assert stored is not None
+    assert stored.runtime_info["available"] is True
+
+
+def test_non_empty_runtime_info_replaces_existing_registration_value():
+    node = make_node()
+    register_node(node)
+
+    replacement_runtime = {
+        "available": False,
+        "cpu_count": 16,
+        "memory_bytes": 16 * 1024**3,
+    }
+    updated = NodeRecord(
+        node_id=node.node_id,
+        hostname=node.hostname,
+        address=node.address,
+        system_info={"cpu_count": 16},
+        runtime_info=replacement_runtime,
+    )
+    register_node(updated)
+
+    stored = get_node(node.node_id)
+
+    assert stored is not None
+    assert stored.runtime_info == replacement_runtime
+
+
+def test_empty_runtime_heartbeat_does_not_replace_legacy_value():
+    node = make_node()
+    register_node(node)
+
+    heartbeat_node(
+        node.node_id,
+        system_info={"cpu_count": 8},
+        runtime_info={},
+    )
+
+    stored = get_node(node.node_id)
+
+    assert stored is not None
+    assert stored.runtime_info["available"] is True
+
+
+def test_legacy_workload_routes_are_removed():
+    from fastapi.testclient import TestClient
+
+    from cloudheal_control_plane.api import app
+
+    with TestClient(app) as client:
+        paths = {route.path for route in app.routes}
+        assert "/workloads" not in paths
+        assert "/workloads/{workload_id}" not in paths
+        assert "/workloads/{workload_id}/schedule" not in paths
+
+
+def test_post_register_hides_runtime_info_but_persists_legacy_metadata():
+    from fastapi.testclient import TestClient
+    from cloudheal_control_plane.api import app
+
+    node = make_node()
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/nodes/register",
+            json=node.model_dump(mode="json"),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["runtime_info"] == {}
+
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT runtime_info FROM nodes WHERE node_id = ?",
+            (node.node_id,),
+        ).fetchone()
+
+    assert json.loads(row["runtime_info"]) == node.runtime_info
+
+
+def test_get_nodes_hides_runtime_info():
+    from fastapi.testclient import TestClient
+    from cloudheal_control_plane.api import app
+
+    node = make_node()
+    register_node(node)
+
+    with TestClient(app) as client:
+        response = client.get("/nodes")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 1
+    assert response.json()[0]["runtime_info"] == {}
+
+
+def test_get_node_hides_runtime_info():
+    from fastapi.testclient import TestClient
+    from cloudheal_control_plane.api import app
+
+    node = make_node()
+    register_node(node)
+
+    with TestClient(app) as client:
+        response = client.get(f"/nodes/{node.node_id}")
+
+    assert response.status_code == 200
+    assert response.json()["runtime_info"] == {}
+
+
+def test_heartbeat_hides_runtime_info_but_persists_metadata():
+    from fastapi.testclient import TestClient
+    from cloudheal_control_plane.api import app
+
+    node = make_node()
+    register_node(node)
+    heartbeat_runtime = {
+        "available": True,
+        "cpu_count": 8,
+        "memory_bytes": 8 * 1024**3,
+    }
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/nodes/{node.node_id}/heartbeat",
+            json={
+                "system_info": {"cpu_count": 8},
+                "runtime_info": heartbeat_runtime,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["runtime_info"] == {}
+
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT runtime_info FROM nodes WHERE node_id = ?",
+            (node.node_id,),
+        ).fetchone()
+
+    assert json.loads(row["runtime_info"]) == heartbeat_runtime
+

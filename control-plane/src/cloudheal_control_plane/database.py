@@ -2,6 +2,7 @@ import os
 import sqlite3
 from pathlib import Path
 import json
+import math
 from datetime import UTC, datetime
 
 
@@ -392,12 +393,6 @@ def claim_recovery_attempt(
         )
         if limit_result is not None:
             return limit_result
-        limit_result = _recovery_claim_limits(
-            connection, incident_id, max_attempts, cooldown_seconds,
-            backoff_multiplier, max_cooldown_seconds,
-        )
-        if limit_result is not None:
-            return limit_result
 
 
         # Automatic recovery is limited to one attempt per incident.
@@ -678,45 +673,93 @@ def _recovery_claim_limits(
             max_attempts = int(raw)
         except ValueError:
             max_attempts = 3
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
+        max_attempts = 3
+    if max_attempts < 0:
+        max_attempts = 3
     if cooldown_seconds is None:
         raw = os.getenv("CLOUDHEAL_RECOVERY_COOLDOWN_SECONDS", "0").strip()
         try:
             cooldown_seconds = float(raw)
         except ValueError:
             cooldown_seconds = 0.0
+    if isinstance(cooldown_seconds, bool) or not isinstance(cooldown_seconds, (int, float)):
+        cooldown_seconds = 0.0
+    cooldown_seconds = float(cooldown_seconds)
+    if not math.isfinite(cooldown_seconds) or cooldown_seconds < 0:
+        cooldown_seconds = 0.0
     if backoff_multiplier is None:
         raw = os.getenv("CLOUDHEAL_RECOVERY_BACKOFF_MULTIPLIER", "2").strip()
         try:
             backoff_multiplier = float(raw)
         except ValueError:
             backoff_multiplier = 2.0
+    if isinstance(backoff_multiplier, bool) or not isinstance(backoff_multiplier, (int, float)):
+        backoff_multiplier = 2.0
+    backoff_multiplier = float(backoff_multiplier)
+    if not math.isfinite(backoff_multiplier) or backoff_multiplier <= 0:
+        backoff_multiplier = 2.0
     if max_cooldown_seconds is None:
         raw = os.getenv("CLOUDHEAL_RECOVERY_MAX_COOLDOWN_SECONDS", "3600").strip()
         try:
             max_cooldown_seconds = float(raw)
         except ValueError:
             max_cooldown_seconds = 3600.0
+    if isinstance(max_cooldown_seconds, bool) or not isinstance(max_cooldown_seconds, (int, float)):
+        max_cooldown_seconds = 3600.0
+    max_cooldown_seconds = float(max_cooldown_seconds)
+    if not math.isfinite(max_cooldown_seconds) or max_cooldown_seconds < 0:
+        max_cooldown_seconds = 3600.0
     rows = connection.execute("SELECT started_at, updated_at, finished_at FROM recovery_attempts WHERE incident_id = ?", (incident_id,)).fetchall()
     if max_attempts and len(rows) >= max_attempts:
         return {"claimed": False, "reason_code": "RECOVERY_ATTEMPT_LIMIT_REACHED", "attempt_count": len(rows), "max_attempts": max_attempts}
+
+    def effective_cooldown() -> float:
+        multiplier = (
+            backoff_multiplier
+            if backoff_multiplier and backoff_multiplier > 1
+            else 1.0
+        )
+        attempt_exponent = max(0, len(rows) - 1)
+        try:
+            growth = cooldown_seconds * (
+                multiplier ** attempt_exponent
+            )
+        except (OverflowError, ZeroDivisionError):
+            growth = max_cooldown_seconds
+        if not math.isfinite(growth):
+            growth = max_cooldown_seconds
+        return min(max_cooldown_seconds, max(0.0, growth))
+
     if cooldown_seconds and rows:
         timestamps = []
+        invalid_timestamp_present = False
         for row in rows:
+            if not row["started_at"] or not row["updated_at"]:
+                invalid_timestamp_present = True
+                continue
             for field in ("started_at", "updated_at", "finished_at"):
                 value = row[field]
                 if value:
                     try:
-                        timestamps.append(datetime.fromisoformat(value))
-                    except ValueError:
-                        pass
+                        timestamp = datetime.fromisoformat(value)
+                        if timestamp.tzinfo is None:
+                            timestamp = timestamp.replace(tzinfo=UTC)
+                        else:
+                            timestamp = timestamp.astimezone(UTC)
+                        timestamps.append(timestamp)
+                    except (TypeError, ValueError, OverflowError):
+                        invalid_timestamp_present = True
+        if invalid_timestamp_present:
+            return {
+                "claimed": False,
+                "reason_code": "RECOVERY_ATTEMPT_TIMESTAMP_INVALID",
+            }
         if timestamps:
             last_attempt_at = max(timestamps)
-            multiplier = backoff_multiplier if backoff_multiplier and backoff_multiplier > 1 else 1.0
-            effective_cooldown = min(max_cooldown_seconds, cooldown_seconds * (multiplier ** (len(rows) - 1)))
+            cooldown = effective_cooldown()
             now = datetime.now(UTC)
-            if last_attempt_at.tzinfo is None:
-                last_attempt_at = last_attempt_at.replace(tzinfo=timezone.utc)
             elapsed = (now - last_attempt_at).total_seconds()
-            if elapsed < effective_cooldown:
-                return {"claimed": False, "reason_code": "RECOVERY_COOLDOWN_ACTIVE", "retry_after_seconds": effective_cooldown - elapsed}
+            if elapsed < cooldown:
+                return {"claimed": False, "reason_code": "RECOVERY_COOLDOWN_ACTIVE", "retry_after_seconds": cooldown - elapsed}
     return None

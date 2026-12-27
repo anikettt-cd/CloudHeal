@@ -17,7 +17,7 @@ def get_system_info() -> dict:
     metric_errors = {}
 
     try:
-        cpu_usage = psutil.cpu_percent(interval=1)
+        cpu_usage = psutil.cpu_percent(interval=None)
         cpu = CPUInfo(
             physical_cores=psutil.cpu_count(logical=False),
             logical_cores=psutil.cpu_count(logical=True),

@@ -22,3 +22,11 @@ def test_control_plane_url_can_be_configured(monkeypatch):
 
 def teardown_module():
     importlib.reload(api)
+
+
+def test_container_and_runtime_routes_are_removed():
+    paths = {route.path for route in api.app.routes}
+
+    assert "/containers" not in paths
+    assert "/containers/{workload_id}/status" not in paths
+    assert "/runtime" not in paths

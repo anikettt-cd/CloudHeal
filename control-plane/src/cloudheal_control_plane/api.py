@@ -1,10 +1,7 @@
-import os
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from uuid import UUID
 from typing import Any, Literal
-from cloudheal_control_plane.workloads.reconciler import WorkloadReconciler
 from pydantic import BaseModel, Field, field_validator
 from fastapi import FastAPI, HTTPException, status
 from cloudheal_control_plane.database import initialize_database, list_incident_history
@@ -59,53 +56,7 @@ from cloudheal_control_plane.registry import (
     heartbeat_node,
     register_node,
 )
-from cloudheal_control_plane.workloads.models import (
-    WorkloadCreate,
-    WorkloadRecord,
-)
-from cloudheal_control_plane.workloads.registry import WorkloadRegistry
-from cloudheal_control_plane.workloads.service import WorkloadService
-
-from cloudheal_control_plane.workloads.scheduler import (
-    ExecutionError,
-    SchedulingError,
-    WorkloadScheduler,
-)
-
 logger = logging.getLogger(__name__)
-
-
-def is_legacy_workload_reconciliation_enabled() -> bool:
-    """Return whether the legacy Docker workload reconciler should run.
-
-    Kubernetes is authoritative for live Kubernetes workload state. The legacy
-    Docker-oriented reconciler is retained for compatibility but is disabled by
-    default so stale SQLite workload records cannot masquerade as active
-    Kubernetes workloads.
-    """
-
-    return os.getenv(
-        "CLOUDHEAL_LEGACY_WORKLOAD_RECONCILIATION_ENABLED",
-        "false",
-    ).strip().lower() in {"1", "true", "yes", "on"}
-
-
-async def reconciliation_loop():
-    while True:
-        try:
-            failures = await asyncio.to_thread(
-                workload_reconciler.reconcile
-            )
-
-            for workload_id in failures:
-                print(
-                    f"[CloudHeal] Detected failed workload: {workload_id}"
-                )
-
-        except Exception as exc:
-            print(f"[CloudHeal] Reconciliation error: {exc}")
-
-        await asyncio.sleep(10)
 
 
 @asynccontextmanager
@@ -113,14 +64,6 @@ async def lifespan(app: FastAPI):
     initialize_database()
 
     background_tasks = []
-
-    if is_legacy_workload_reconciliation_enabled():
-        background_tasks.append(
-            asyncio.create_task(
-                reconciliation_loop(),
-                name="workload-reconciliation",
-            )
-        )
 
     background_tasks.append(
         asyncio.create_task(
@@ -186,13 +129,6 @@ class KubernetesDeploymentCreate(BaseModel):
 class KubernetesDeploymentScale(BaseModel):
     replicas: int = Field(ge=0, le=20)
 
-# Shared workload-management instances.
-workload_registry = WorkloadRegistry()
-workload_service = WorkloadService(workload_registry)
-workload_scheduler = WorkloadScheduler(workload_service)
-workload_reconciler = WorkloadReconciler(workload_service)
-
-
 @app.get("/incidents/history")
 def incident_history(limit: int = 50):
     """Return recent incidents and their recovery attempts."""
@@ -213,10 +149,16 @@ def health():
 # Node endpoints
 
 
+def _public_node_record(node: NodeRecord) -> NodeRecord:
+    """Return a NodeRecord-compatible response without runtime metadata."""
+    return node.model_copy(update={"runtime_info": {}})
+
+
 @app.post("/nodes/register", response_model=NodeRecord)
 def register(node: NodeRecord):
     try:
-        return register_node(node)
+        registered = register_node(node)
+        return _public_node_record(registered)
     except NodeIdentityConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -226,7 +168,7 @@ def register(node: NodeRecord):
 
 @app.get("/nodes", response_model=list[NodeRecord])
 def nodes():
-    return get_nodes()
+    return [_public_node_record(node) for node in get_nodes()]
 
 
 @app.get("/nodes/{node_id}", response_model=NodeRecord)
@@ -238,7 +180,7 @@ def node(node_id: str):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Node not found",
         )
-    return result
+    return _public_node_record(result)
 
 
 @app.post("/nodes/{node_id}/heartbeat", response_model=NodeRecord)
@@ -255,59 +197,9 @@ def heartbeat(node_id: str, request: NodeHeartbeat):
             detail="Node not found",
         )
 
-    return result
+    return _public_node_record(result)
 
 
-# Workload endpoints
-
-
-@app.post(
-    "/workloads",
-    response_model=WorkloadRecord,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_workload(request: WorkloadCreate):
-    return workload_service.create_workload(request)
-
-
-@app.get("/workloads", response_model=list[WorkloadRecord])
-def list_workloads():
-    return workload_service.list_workloads()
-
-
-@app.get("/workloads/{workload_id}", response_model=WorkloadRecord)
-def get_workload(workload_id: UUID):
-    result = workload_service.get_workload(workload_id)
-
-    if result is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Workload not found",
-        )
-    return result
-
-@app.post(
-    "/workloads/{workload_id}/schedule",
-    response_model=WorkloadRecord,
-)
-def schedule_workload(workload_id: UUID):
-    try:
-        return workload_scheduler.schedule(workload_id)
-    except LookupError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except ExecutionError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from exc
-    except SchedulingError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
 
 @app.get("/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}")
 def inspect_kubernetes_deployment(namespace: str, name: str):

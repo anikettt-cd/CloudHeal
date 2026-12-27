@@ -7,7 +7,9 @@ IDENTITY_FILE = Path.home() / ".cloudheal" / "node_id"
 
 def get_node_id() -> str:
     if IDENTITY_FILE.exists():
-        return IDENTITY_FILE.read_text(encoding="utf-8").strip()
+        stored_id = IDENTITY_FILE.read_text(encoding="utf-8").strip()
+        if stored_id:
+            return stored_id
 
     node_id = str(uuid4())
 

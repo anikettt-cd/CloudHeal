@@ -11,7 +11,6 @@ def test_register_with_control_plane_success(monkeypatch):
     monkeypatch.setattr(registration, "get_hostname", lambda: "test-host")
     monkeypatch.setattr(registration, "get_local_ip", lambda: "100.1.2.3")
     monkeypatch.setattr(registration, "get_system_info", lambda: {"hostname": "test-host"})
-    monkeypatch.setattr(registration, "get_runtime_info", lambda: {"available": False})
 
     with patch("cloudheal_node_agent.registration.httpx.post") as mock_post:
         mock_post.return_value.raise_for_status = lambda: None
@@ -19,6 +18,9 @@ def test_register_with_control_plane_success(monkeypatch):
 
     mock_post.assert_called_once()
     assert mock_post.call_args.args[0] == "http://example:9000/nodes/register"
+    payload = mock_post.call_args.kwargs["json"]
+    assert payload["runtime_info"] == {}
+    assert payload["system_info"] == {"hostname": "test-host"}
 
 
 def test_register_with_control_plane_raises_on_http_error(monkeypatch):
@@ -26,7 +28,6 @@ def test_register_with_control_plane_raises_on_http_error(monkeypatch):
     monkeypatch.setattr(registration, "get_hostname", lambda: "test-host")
     monkeypatch.setattr(registration, "get_local_ip", lambda: "100.1.2.3")
     monkeypatch.setattr(registration, "get_system_info", lambda: {"hostname": "test-host"})
-    monkeypatch.setattr(registration, "get_runtime_info", lambda: {"available": False})
 
     with patch("cloudheal_node_agent.registration.httpx.post") as mock_post:
         mock_post.return_value.raise_for_status.side_effect = httpx.HTTPStatusError(

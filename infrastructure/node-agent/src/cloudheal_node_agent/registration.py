@@ -4,7 +4,6 @@ import httpx
 from fastapi.encoders import jsonable_encoder
 from cloudheal_node_agent.identity import get_node_id
 from cloudheal_node_agent.network import get_local_ip
-from cloudheal_node_agent.runtime_info import get_runtime_info
 from cloudheal_node_agent.system import get_system_info
 
 
@@ -21,7 +20,7 @@ def register_with_control_plane(
         "address": get_local_ip(),
         "status": "healthy",
         "system_info": jsonable_encoder(get_system_info()),
-        "runtime_info": get_runtime_info(),
+        "runtime_info": {},
     }
 
     response = httpx.post(
