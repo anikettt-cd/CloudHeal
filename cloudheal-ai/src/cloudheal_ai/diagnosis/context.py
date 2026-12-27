@@ -31,7 +31,7 @@ class IncidentContext(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    incident_id: str
+    incident_id: str | int
     resource_key: str
     status: str
     classification: str
