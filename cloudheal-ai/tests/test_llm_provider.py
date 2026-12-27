@@ -59,3 +59,7 @@ def test_provider_supports_diagnosis_and_remediation():
     assert proposal.target_resource_key == (
         "kubernetes:deployment:default:api"
     )
+
+
+def test_async_mock_provider_satisfies_runtime_protocol():
+    assert isinstance(FakeLLMProvider(), LLMProvider)
