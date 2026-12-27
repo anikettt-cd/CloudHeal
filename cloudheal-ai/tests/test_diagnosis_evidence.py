@@ -165,15 +165,22 @@ def test_contradictory_evidence_is_preserved():
 
     prepared = prepare_evidence(context)
 
-    contradiction = next(
-        item for item in prepared.contradictions
-        if item.key == "kubernetes.pods.ready"
+    assert not any(
+        item.key in {
+            "kubernetes.pods.ready",
+            "kubernetes.pods[0].ready",
+            "kubernetes.pods[1].ready",
+        }
+        for item in prepared.contradictions
     )
-    assert {entry["value"] for entry in contradiction.values} == {True, False}
-    assert {entry["source"] for entry in contradiction.values} == {
-        "kubernetes.pods[0]",
-        "kubernetes.pods[1]",
-    }
+    assert not any(
+        item.key in {
+            "kubernetes.pods.name",
+            "kubernetes.pods[0].name",
+            "kubernetes.pods[1].name",
+        }
+        for item in prepared.contradictions
+    )
 
 
 def test_evidence_count_limit_exposes_truncation():
@@ -380,20 +387,16 @@ def test_secret_redaction_in_contradictions():
     )
 
     prepared = prepare_evidence(context)
-    contradiction = next(
-        (
-            item
-            for item in prepared.contradictions
-            if item.key == "kubernetes.pods.annotation"
-        ),
-        None,
-    )
+    pod_annotations = [
+        item
+        for item in prepared.items
+        if item.key == "annotation"
+        and item.source.startswith("kubernetes.pods")
+    ]
 
-    assert contradiction is not None
-    assert any(
-        value["value"] == "[REDACTED]"
-        for value in contradiction.values
-    )
+    assert len(pod_annotations) == 2
+    assert pod_annotations[0].value == "[REDACTED]"
+    assert pod_annotations[1].value == "Fixed value"
 
 
 def test_full_payload_serialized_size_is_exact_and_bounded():
@@ -480,7 +483,11 @@ def test_contradictions_exclude_truncated_evidence():
 
     assert prepared.truncation.omitted_count >= 1
     assert not any(
-        contradiction.key == "kubernetes.pods.ready"
+        contradiction.key in {
+            "kubernetes.pods.ready",
+            "kubernetes.pods[0].ready",
+            "kubernetes.pods[1].ready",
+        }
         for contradiction in prepared.contradictions
     )
 
@@ -507,6 +514,31 @@ def test_all_external_evidence_is_marked_untrusted():
 
     assert all(item.untrusted for item in prepared.items)
     assert prepared.metadata["derived"] is True
+
+
+def test_multiple_normal_pods_do_not_create_false_contradictions():
+    context = make_context(
+        kubernetes=KubernetesEvidence(
+            pods=[
+                {"name": "api-a", "phase": "Running", "ready": True},
+                {"name": "api-b", "phase": "Running", "ready": False},
+            ],
+        ),
+    )
+
+    prepared = prepare_evidence(context)
+
+    assert not any(
+        contradiction.key in {
+            "kubernetes.pods[0].name",
+            "kubernetes.pods[1].name",
+            "kubernetes.pods[0].phase",
+            "kubernetes.pods[1].phase",
+            "kubernetes.pods[0].ready",
+            "kubernetes.pods[1].ready",
+        }
+        for contradiction in prepared.contradictions
+    )
 
 
 def test_output_is_deterministic_across_calls():

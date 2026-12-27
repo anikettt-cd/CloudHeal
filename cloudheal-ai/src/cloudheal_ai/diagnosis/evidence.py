@@ -185,8 +185,7 @@ def _full_evidence_path(item: EvidenceItem) -> str:
     ) and item.key in canonical_replica_fields:
         return f"deployment.{item.key}"
 
-    source = re.sub(r"\[\d+\]", "", item.source)
-    return f"{source}.{item.key}"
+    return f"{item.source}.{item.key}"
 
 
 def _find_contradictions(items: list[EvidenceItem]) -> list[Contradiction]:

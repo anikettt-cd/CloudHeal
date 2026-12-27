@@ -3,7 +3,11 @@ import asyncio
 from cloudheal_ai.diagnosis.context import IncidentContext
 from cloudheal_ai.diagnosis.models import DiagnosisResult
 from cloudheal_ai.llm.providers.base import LLMProvider
-from cloudheal_ai.planning.models import RemediationProposal
+from cloudheal_ai.planning.models import (
+    EvidenceReference,
+    RemediationProposal,
+    RestartJustification,
+)
 
 
 class FakeLLMProvider:
@@ -28,6 +32,13 @@ class FakeLLMProvider:
             rationale=diagnosis.suspected_root_cause,
             confidence=0.75,
             expected_outcome="Deployment may recover.",
+            restart_justification=RestartJustification.REPLICA_DEGRADATION,
+            evidence_references=[
+                EvidenceReference(
+                    source="kubernetes.deployment",
+                    key="desired_replicas",
+                ),
+            ],
         )
 
 
