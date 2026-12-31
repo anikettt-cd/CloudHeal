@@ -8,6 +8,10 @@ from cloudheal_ai.diagnosis.context import (
     RecoveryAttemptContext,
 )
 from cloudheal_ai.diagnosis.models import DiagnosisResult
+from cloudheal_ai.llm.providers.base import (
+    ProviderIncidentRequest,
+    ProviderRemediationRequest,
+)
 from cloudheal_ai.exceptions import (
     InvalidRemediationProposalError,
     ProviderUnavailableError,
@@ -64,10 +68,10 @@ class MockProvider:
         self.error = error
         self.calls = 0
 
-    async def generate_diagnosis(self, context):
+    async def generate_diagnosis(self, request: ProviderIncidentRequest):
         raise AssertionError("planning test should not generate diagnosis")
 
-    async def generate_remediation(self, context, diagnosis):
+    async def generate_remediation(self, request: ProviderRemediationRequest):
         self.calls += 1
         if self.error is not None:
             raise self.error
@@ -540,7 +544,7 @@ def test_unsupported_action_provider_output_is_rejected():
     context = make_context()
 
     class UnsupportedProvider(MockProvider):
-        async def generate_remediation(self, context, diagnosis):
+        async def generate_remediation(self, request: ProviderRemediationRequest):
             self.calls += 1
             return {"action": "DELETE_DEPLOYMENT"}
 
@@ -625,10 +629,10 @@ def test_human_review_is_enforced():
     context = make_context()
 
     class DisablingProvider(MockProvider):
-        async def generate_remediation(self, context, diagnosis):
+        async def generate_remediation(self, request: ProviderRemediationRequest):
             self.calls += 1
             return {
-                "target_resource_key": context.resource_key,
+                "target_resource_key": request.target_resource_key,
                 "action": "RESTART_DEPLOYMENT",
                 "rationale": "Restart may restore replicas.",
                 "confidence": 0.7,
@@ -751,6 +755,199 @@ def test_free_text_rationale_does_not_override_structured_evidence():
     assert result.status == PlanningStatus.RESTART_RECOMMENDED
     assert result.proposal is not None
     assert result.proposal.action == "RESTART_DEPLOYMENT"
+
+
+@pytest.mark.parametrize(
+    "involved_object",
+    [
+        None,
+        {},
+        {"kind": "Pod", "namespace": "default"},
+        {"kind": "Pod", "name": "api-0"},
+        {"kind": "Deployment", "name": "api", "namespace": "default"},
+        {"kind": "Pod", "name": "api-0", "namespace": "other"},
+    ],
+)
+def test_crash_loop_event_identity_must_be_complete_and_valid(
+    involved_object,
+):
+    event = {
+        "reason": "CrashLoopBackOff",
+        "message": "Container is restarting",
+    }
+    if involved_object is not None:
+        event["involved_object"] = involved_object
+
+    context = make_context(
+        kubernetes=KubernetesEvidence(
+            deployment={
+                "name": "api",
+                "namespace": "default",
+                "selector": {"matchLabels": {"app": "api"}},
+            },
+            pods=[
+                {
+                    "name": "api-0",
+                    "namespace": "default",
+                    "labels": {"app": "api"},
+                    "owner_references": [
+                        {"kind": "ReplicaSet", "name": "api-rs"}
+                    ],
+                }
+            ],
+            events=[event],
+        )
+    )
+    proposal = RemediationProposal(
+        target_resource_key=context.resource_key,
+        action="RESTART_DEPLOYMENT",
+        rationale="The container has an explicit crash-loop event.",
+        confidence=0.8,
+        expected_outcome="The pod recovers.",
+        safety_considerations=["Human review is required."],
+        restart_justification=RestartJustification.CRASH_LOOP,
+        evidence_references=[
+            EvidenceReference(
+                source="kubernetes.events",
+                index=0,
+                key="reason",
+            )
+        ],
+    )
+    provider = MockProvider(proposal)
+
+    result = asyncio.run(
+        RemediationPlanner(provider).plan(context, make_diagnosis())
+    )
+
+    assert result.status == PlanningStatus.NO_ACTION
+
+
+@pytest.mark.parametrize(
+    "pod",
+    [
+        {"name": "api-0", "namespace": "default"},
+        {
+            "name": "api-0",
+            "namespace": "default",
+            "labels": {"app": "other"},
+            "owner_references": [
+                {"kind": "ReplicaSet", "name": "other-rs"}
+            ],
+        },
+        {
+            "name": "api-0",
+            "namespace": "default",
+            "labels": {"app": "api"},
+            "owner_references": [
+                {"kind": "ReplicaSet", "name": "api-rs-1"},
+                {"kind": "ReplicaSet", "name": "api-rs-2"},
+            ],
+        },
+    ],
+)
+def test_crash_loop_pod_owner_must_be_unambiguous(pod):
+    context = make_context(
+        kubernetes=KubernetesEvidence(
+            deployment={
+                "name": "api",
+                "namespace": "default",
+                "selector": {"matchLabels": {"app": "api"}},
+            },
+            pods=[pod],
+            events=[
+                {
+                    "reason": "CrashLoopBackOff",
+                    "message": "Container is restarting",
+                    "involved_object": {
+                        "kind": "Pod",
+                        "name": "api-0",
+                        "namespace": "default",
+                        "uid": "pod-api-0",
+                    },
+                }
+            ],
+        )
+    )
+    proposal = RemediationProposal(
+        target_resource_key=context.resource_key,
+        action="RESTART_DEPLOYMENT",
+        rationale="The container has an explicit crash-loop event.",
+        confidence=0.8,
+        expected_outcome="The pod recovers.",
+        safety_considerations=["Human review is required."],
+        restart_justification=RestartJustification.CRASH_LOOP,
+        evidence_references=[
+            EvidenceReference(
+                source="kubernetes.events",
+                index=0,
+                key="reason",
+            )
+        ],
+    )
+    provider = MockProvider(proposal)
+
+    result = asyncio.run(
+        RemediationPlanner(provider).plan(context, make_diagnosis())
+    )
+
+    assert result.status == PlanningStatus.NO_ACTION
+
+
+def test_crash_loop_event_message_cannot_substitute_for_reason():
+    context = make_context(
+        kubernetes=KubernetesEvidence(
+            deployment={
+                "name": "api",
+                "namespace": "default",
+                "selector": {"matchLabels": {"app": "api"}},
+            },
+            pods=[
+                {
+                    "name": "api-0",
+                    "namespace": "default",
+                    "labels": {"app": "api"},
+                    "owner_references": [
+                        {"kind": "Deployment", "name": "api"}
+                    ],
+                }
+            ],
+            events=[
+                {
+                    "reason": "BackOff",
+                    "message": "CrashLoopBackOff",
+                    "involved_object": {
+                        "kind": "Pod",
+                        "name": "api-0",
+                        "namespace": "default",
+                    },
+                }
+            ],
+        )
+    )
+    proposal = RemediationProposal(
+        target_resource_key=context.resource_key,
+        action="RESTART_DEPLOYMENT",
+        rationale="The container is crashing.",
+        confidence=0.8,
+        expected_outcome="The pod recovers.",
+        safety_considerations=["Human review is required."],
+        restart_justification=RestartJustification.CRASH_LOOP,
+        evidence_references=[
+            EvidenceReference(
+                source="kubernetes.events",
+                index=0,
+                key="reason",
+            )
+        ],
+    )
+    provider = MockProvider(proposal)
+
+    result = asyncio.run(
+        RemediationPlanner(provider).plan(context, make_diagnosis())
+    )
+
+    assert result.status == PlanningStatus.NO_ACTION
 
 
 def test_unrelated_restart_shares_no_deterministic_consistency_requirement():
@@ -906,7 +1103,7 @@ def test_partial_crash_loop_event_blocks_restart():
     assert result.reason_code == "PARTIAL_EVIDENCE"
 
 
-def test_valid_crash_loop_event_supports_restart():
+def test_crash_loop_evidence_without_proven_owner_chain_fails_closed():
     context = make_context(
         evidence={"crash_loop_detected": True},
         kubernetes=KubernetesEvidence(
@@ -914,12 +1111,25 @@ def test_valid_crash_loop_event_supports_restart():
                 "desired_replicas": 1,
                 "ready_replicas": 0,
                 "available_replicas": 0,
+                "name": "api",
+                "namespace": "default",
+                "selector": {
+                    "match_labels": {"app": "api"}
+                },
             },
             pods=[
                 {
                     "name": "api-0",
+                    "namespace": "default",
                     "phase": "Running",
                     "ready": False,
+                    "labels": {"app": "api"},
+                    "owner_references": [
+                        {
+                            "kind": "ReplicaSet",
+                            "name": "foreign-api-abc",
+                        }
+                    ],
                     "containers": [
                         {
                             "name": "api",
@@ -935,6 +1145,12 @@ def test_valid_crash_loop_event_supports_restart():
                 {
                     "reason": "CrashLoopBackOff",
                     "message": "Container is restarting",
+                    "involved_object": {
+                        "kind": "Pod",
+                        "name": "api-0",
+                        "namespace": "default",
+                        "uid": "pod-api-0",
+                    },
                 }
             ],
         ),
@@ -961,9 +1177,15 @@ def test_valid_crash_loop_event_supports_restart():
         RemediationPlanner(provider).plan(context, make_diagnosis())
     )
 
-    assert result.status == PlanningStatus.RESTART_RECOMMENDED
+    assert result.status == PlanningStatus.NO_ACTION
+    assert (
+        result.reason_code
+        == PlanningReasonCode.INVALID_RESTART_JUSTIFICATION
+    )
     assert result.proposal is not None
-    assert result.proposal.action == "RESTART_DEPLOYMENT"
+    assert result.proposal.action is None
+    assert result.proposal.restart_justification is None
+    assert result.proposal.evidence_references == []
 
 
 @pytest.mark.parametrize(

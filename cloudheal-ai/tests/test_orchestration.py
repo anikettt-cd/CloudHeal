@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from cloudheal_ai.exceptions import (
     InvalidDiagnosisError,
+    InvalidIncidentContextError,
     InvalidRemediationProposalError,
     ProviderTimeoutError,
     ProviderUnavailableError,
@@ -12,7 +13,11 @@ from cloudheal_ai.exceptions import (
 )
 from cloudheal_ai.diagnosis.context import IncidentContext, KubernetesEvidence
 from cloudheal_ai.diagnosis.models import DiagnosisResult
-from cloudheal_ai.llm.providers.base import LLMProvider
+from cloudheal_ai.llm.providers.base import (
+    LLMProvider,
+    ProviderIncidentRequest,
+    ProviderRemediationRequest,
+)
 from cloudheal_ai.orchestration.service import IncidentOrchestrator
 from cloudheal_ai.orchestration.models import (
     IncidentOrchestrationStatus,
@@ -23,7 +28,7 @@ from cloudheal_ai.planning.models import (
     RemediationProposal,
     RestartJustification,
 )
-from cloudheal_ai.planning.service import PlanningReasonCode
+from cloudheal_ai.planning.service import PlanningReasonCode, RemediationPlanner
 
 
 RESOURCE_KEY = "kubernetes:deployment:default:api"
@@ -32,10 +37,13 @@ RESOURCE_KEY = "kubernetes:deployment:default:api"
 class FakeLLMProvider:
     def __init__(self, proposal_target: str = RESOURCE_KEY) -> None:
         self.calls = []
+        self.diagnosis_requests = []
+        self.remediation_requests = []
         self.proposal_target = proposal_target
 
-    async def generate_diagnosis(self, context: IncidentContext):
+    async def generate_diagnosis(self, request: ProviderIncidentRequest):
         self.calls.append("diagnosis")
+        self.diagnosis_requests.append(request)
         return DiagnosisResult(
             summary="Deployment has unavailable replicas",
             suspected_root_cause="One or more pods are unhealthy",
@@ -45,11 +53,14 @@ class FakeLLMProvider:
 
     async def generate_remediation(
         self,
-        context: IncidentContext,
-        diagnosis: DiagnosisResult,
+        request: ProviderRemediationRequest,
     ):
         self.calls.append("remediation")
-        assert diagnosis.summary == "Deployment has unavailable replicas"
+        self.remediation_requests.append(request)
+        assert (
+            request.diagnosis.summary
+            == "Deployment has unavailable replicas"
+        )
 
         return RemediationProposal(
             target_resource_key=self.proposal_target,
@@ -111,6 +122,57 @@ def test_orchestrator_runs_diagnosis_before_remediation():
     assert result.proposal.target_resource_key == RESOURCE_KEY
 
 
+def test_provider_inputs_are_prepared_bounded_and_do_not_contain_context():
+    context = make_context()
+    context.evidence["password"] = "provider-secret-value"
+    context.evidence["large_log"] = "x" * 100_000
+    provider = FakeLLMProvider()
+
+    result = asyncio.run(IncidentOrchestrator(provider).run(context))
+
+    diagnosis_request = provider.diagnosis_requests[0]
+    remediation_request = provider.remediation_requests[0]
+    assert isinstance(diagnosis_request, ProviderIncidentRequest)
+    assert isinstance(remediation_request, ProviderRemediationRequest)
+    assert not hasattr(diagnosis_request, "context")
+    assert not hasattr(remediation_request, "context")
+    assert diagnosis_request.target_resource_key == RESOURCE_KEY
+    assert remediation_request.target_resource_key == RESOURCE_KEY
+    assert diagnosis_request.prepared_evidence.truncation.size_exceeded
+    assert remediation_request.prepared_evidence.truncation.size_exceeded
+    assert "provider-secret-value" not in diagnosis_request.evidence_json
+    assert "provider-secret-value" not in remediation_request.evidence_json
+    assert result.status == IncidentOrchestrationStatus.NO_ACTION
+
+
+def test_run_rejects_mutated_invalid_incident_context():
+    context = make_context()
+    context.status = None
+    provider = FakeLLMProvider()
+
+    with pytest.raises(
+        InvalidIncidentContextError,
+        match="valid IncidentContext",
+    ):
+        asyncio.run(IncidentOrchestrator(provider).run(context))
+
+    assert provider.calls == []
+
+
+def test_evidence_preparation_failure_prevents_provider_call():
+    context = make_context()
+    context.evidence["unsupported"] = object()
+    provider = FakeLLMProvider()
+
+    with pytest.raises(
+        InvalidIncidentContextError,
+        match="evidence could not be safely prepared",
+    ):
+        asyncio.run(IncidentOrchestrator(provider).run(context))
+
+    assert provider.calls == []
+
+
 def test_orchestrator_rejects_mismatched_proposal_target():
     provider = FakeLLMProvider(
         proposal_target="kubernetes:deployment:default:another-api"
@@ -124,7 +186,7 @@ def test_orchestrator_rejects_mismatched_proposal_target():
 
 
 class InvalidDiagnosisProvider(FakeLLMProvider):
-    async def generate_diagnosis(self, context: IncidentContext):
+    async def generate_diagnosis(self, request: ProviderIncidentRequest):
         self.calls.append("diagnosis")
         return {"summary": "Unvalidated diagnosis"}
 
@@ -132,8 +194,7 @@ class InvalidDiagnosisProvider(FakeLLMProvider):
 class InvalidRemediationProvider(FakeLLMProvider):
     async def generate_remediation(
         self,
-        context: IncidentContext,
-        diagnosis: DiagnosisResult,
+        request: ProviderRemediationRequest,
     ):
         self.calls.append("remediation")
         return {"action": "RESTART_DEPLOYMENT"}
@@ -163,12 +224,11 @@ def test_explicit_result_returns_no_action():
     provider = FakeLLMProvider()
 
     async def no_action(
-        context: IncidentContext,
-        diagnosis: DiagnosisResult,
+        request: ProviderRemediationRequest,
     ):
         provider.calls.append("remediation")
         return RemediationProposal(
-            target_resource_key=context.resource_key,
+            target_resource_key=request.target_resource_key,
             action=None,
             rationale="Additional evidence is needed",
             confidence=0.4,
@@ -186,7 +246,7 @@ def test_explicit_result_returns_no_action():
 
 def test_explicit_result_skips_planning_for_low_confidence():
     class LowConfidenceProvider(FakeLLMProvider):
-        async def generate_diagnosis(self, context: IncidentContext):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
             self.calls.append("diagnosis")
             return DiagnosisResult(
                 summary="Insufficient evidence",
@@ -204,9 +264,27 @@ def test_explicit_result_skips_planning_for_low_confidence():
     assert provider.calls == ["diagnosis"]
 
 
+def test_run_rejects_mutated_invalid_diagnosis_before_planning():
+    class MutatedDiagnosisProvider(FakeLLMProvider):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
+            diagnosis = await super().generate_diagnosis(request)
+            diagnosis.confidence = 1.5
+            return diagnosis
+
+    provider = MutatedDiagnosisProvider()
+
+    with pytest.raises(
+        InvalidDiagnosisError,
+        match="valid DiagnosisResult",
+    ):
+        asyncio.run(IncidentOrchestrator(provider).run(make_context()))
+
+    assert provider.calls == ["diagnosis"]
+
+
 def test_different_mock_provider_can_be_injected():
     class AlternativeProvider:
-        async def generate_diagnosis(self, context: IncidentContext):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
             return DiagnosisResult(
                 summary="Alternative diagnosis",
                 suspected_root_cause="Unavailable evidence",
@@ -215,8 +293,7 @@ def test_different_mock_provider_can_be_injected():
 
         async def generate_remediation(
             self,
-            context: IncidentContext,
-            diagnosis: DiagnosisResult,
+            request: ProviderRemediationRequest,
         ):
             raise AssertionError("planning should be skipped")
 
@@ -231,13 +308,12 @@ def test_different_mock_provider_can_be_injected():
 
 def test_run_rejects_invalid_diagnosis_with_explicit_error():
     class InvalidProvider:
-        async def generate_diagnosis(self, context: IncidentContext):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
             return {"summary": "invalid"}
 
         async def generate_remediation(
             self,
-            context: IncidentContext,
-            diagnosis: DiagnosisResult,
+            request: ProviderRemediationRequest,
         ):
             raise AssertionError("planning should not be called")
 
@@ -252,8 +328,7 @@ def test_run_rejects_invalid_proposal_with_explicit_error():
     class InvalidProvider(FakeLLMProvider):
         async def generate_remediation(
             self,
-            context: IncidentContext,
-            diagnosis: DiagnosisResult,
+            request: ProviderRemediationRequest,
         ):
             return {"action": "RESTART_DEPLOYMENT"}
 
@@ -282,13 +357,12 @@ def test_run_rejects_mismatched_target_with_explicit_error():
 )
 def test_provider_failures_remain_distinguishable(provider_error):
     class FailingProvider:
-        async def generate_diagnosis(self, context: IncidentContext):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
             raise provider_error
 
         async def generate_remediation(
             self,
-            context: IncidentContext,
-            diagnosis: DiagnosisResult,
+            request: ProviderRemediationRequest,
         ):
             raise AssertionError("planning should not be called")
 
@@ -298,13 +372,12 @@ def test_provider_failures_remain_distinguishable(provider_error):
 
 def test_unexpected_provider_exception_is_not_swallowed():
     class UnexpectedProvider:
-        async def generate_diagnosis(self, context: IncidentContext):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
             raise RuntimeError("unexpected provider failure")
 
         async def generate_remediation(
             self,
-            context: IncidentContext,
-            diagnosis: DiagnosisResult,
+            request: ProviderRemediationRequest,
         ):
             raise AssertionError("planning should not be called")
 
@@ -323,16 +396,38 @@ def test_analyze_incident_uses_consolidated_workflow():
     assert provider.calls == ["diagnosis", "remediation"]
 
 
+def test_run_rejects_mutated_invalid_proposal_model():
+    class MutatedProposalProvider(FakeLLMProvider):
+        async def generate_remediation(
+            self,
+            request: ProviderRemediationRequest,
+        ):
+            proposal = await super().generate_remediation(
+                request,
+            )
+            proposal.safety_considerations = [""]
+            return proposal
+
+    provider = MutatedProposalProvider()
+
+    with pytest.raises(
+        InvalidRemediationProposalError,
+        match="valid RemediationProposal",
+    ):
+        asyncio.run(IncidentOrchestrator(provider).run(make_context()))
+
+    assert provider.calls == ["diagnosis", "remediation"]
+
+
 def test_analyze_incident_reports_no_action():
     provider = FakeLLMProvider()
 
     async def no_action(
-        context: IncidentContext,
-        diagnosis: DiagnosisResult,
+        request: ProviderRemediationRequest,
     ):
         provider.calls.append("remediation")
         return RemediationProposal(
-            target_resource_key=context.resource_key,
+            target_resource_key=request.target_resource_key,
             action=None,
             rationale="Additional evidence is required.",
             confidence=0.4,
@@ -351,7 +446,7 @@ def test_analyze_incident_reports_no_action():
 
 def test_analyze_incident_reports_planning_skipped():
     class LowConfidenceProvider(FakeLLMProvider):
-        async def generate_diagnosis(self, context: IncidentContext):
+        async def generate_diagnosis(self, request: ProviderIncidentRequest):
             self.calls.append("diagnosis")
             return DiagnosisResult(
                 summary="Insufficient evidence",
@@ -453,3 +548,35 @@ def test_orchestration_accepts_plain_string_reason_codes():
 
     assert skipped.reason_code == "LOW_CONFIDENCE_DIAGNOSIS"
     assert no_action.reason_code == "NO_ACTION_RECOMMENDED"
+
+
+def test_planner_revalidates_mutated_context_before_provider_call():
+    context = make_context()
+    context.status = None
+    provider = FakeLLMProvider()
+    diagnosis = DiagnosisResult(
+        summary="Deployment degraded",
+        suspected_root_cause="Pods are not ready",
+        confidence=0.8,
+    )
+
+    with pytest.raises(InvalidIncidentContextError):
+        asyncio.run(RemediationPlanner(provider).plan(context, diagnosis))
+
+    assert provider.calls == []
+
+
+def test_planner_revalidates_nonfinite_diagnosis_before_provider_call():
+    context = make_context()
+    diagnosis = DiagnosisResult(
+        summary="Deployment degraded",
+        suspected_root_cause="Pods are not ready",
+        confidence=0.8,
+    )
+    diagnosis.confidence = float("nan")
+    provider = FakeLLMProvider()
+
+    with pytest.raises(InvalidDiagnosisError):
+        asyncio.run(RemediationPlanner(provider).plan(context, diagnosis))
+
+    assert provider.calls == []

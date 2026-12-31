@@ -4,7 +4,7 @@ import re
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from cloudheal_ai.diagnosis.context import IncidentContext
 from cloudheal_ai.diagnosis.models import DiagnosisResult
@@ -19,6 +19,7 @@ from cloudheal_ai.diagnosis.evidence import (
     EvidenceItem,
     PreparedEvidence,
     prepare_evidence,
+    validate_evidence_input_complexity,
 )
 from cloudheal_ai.planning.models import (
     EvidenceReference,
@@ -27,6 +28,8 @@ from cloudheal_ai.planning.models import (
 
 if TYPE_CHECKING:
     from cloudheal_ai.llm.providers.base import LLMProvider
+
+from cloudheal_ai.llm.providers.models import ProviderRemediationRequest
 
 
 MINIMUM_PLANNING_CONFIDENCE = 0.5
@@ -300,39 +303,9 @@ def _validate_replica_degradation(
     return True, PlanningReasonCode.RESTART_DEPLOYMENT_RECOMMENDED
 
 
-def _validate_crash_loop(
-    prepared: PreparedEvidence,
-    references: list[EvidenceReference],
-) -> tuple[bool, PlanningReasonCode]:
-    if len(references) != 1:
-        return False, PlanningReasonCode.INVALID_EVIDENCE_REFERENCE
-
-    reference = references[0]
-    if (
-        reference.source != "kubernetes.events"
-        or reference.index is None
-        or reference.index < 0
-        or reference.key != "reason"
-    ):
-        return False, PlanningReasonCode.INVALID_EVIDENCE_REFERENCE
-
-    item = _resolve_evidence_reference(prepared, reference)
-    if item is None:
-        return False, PlanningReasonCode.INVALID_EVIDENCE_REFERENCE
-    if (
-        not isinstance(item.value, str)
-        or item.value.strip().lower() != "crashloopbackoff"
-    ):
-        return False, PlanningReasonCode.INVALID_RESTART_JUSTIFICATION
-
-    return (
-        True,
-        PlanningReasonCode.RESTART_DEPLOYMENT_RECOMMENDED,
-    )
-
-
 def _validate_restart_justification(
     context: IncidentContext,
+    prepared: PreparedEvidence,
     proposal: RemediationProposal,
 ) -> tuple[bool, PlanningReasonCode]:
     if context.kubernetes.partial:
@@ -340,7 +313,6 @@ def _validate_restart_justification(
     if context.kubernetes.errors:
         return False, PlanningReasonCode.PARTIAL_EVIDENCE
 
-    prepared = prepare_evidence(context)
     if prepared.truncation.count_exceeded:
         return False, PlanningReasonCode.TRUNCATED_EVIDENCE
     if prepared.truncation.size_exceeded:
@@ -366,10 +338,7 @@ def _validate_restart_justification(
             proposal.evidence_references,
         )
     if proposal.restart_justification == RestartJustification.CRASH_LOOP:
-        return _validate_crash_loop(
-            prepared,
-            proposal.evidence_references,
-        )
+        return False, PlanningReasonCode.INVALID_RESTART_JUSTIFICATION
     return False, PlanningReasonCode.INVALID_RESTART_JUSTIFICATION
 
 
@@ -413,10 +382,32 @@ class RemediationPlanner:
             raise InvalidIncidentContextError(
                 "context must be an IncidentContext"
             )
+        try:
+            validate_evidence_input_complexity(context)
+        except ValueError as exc:
+            raise InvalidIncidentContextError(
+                "incident evidence could not be safely prepared"
+            ) from exc
+        try:
+            context = IncidentContext.model_validate(
+                context.model_dump(mode="python")
+            )
+        except ValidationError as exc:
+            raise InvalidIncidentContextError(
+                "context must be a valid IncidentContext"
+            ) from exc
         if not isinstance(diagnosis, DiagnosisResult):
             raise InvalidDiagnosisError(
                 "diagnosis must be a DiagnosisResult"
             )
+        try:
+            diagnosis = DiagnosisResult.model_validate(
+                diagnosis.model_dump(mode="python")
+            )
+        except ValidationError as exc:
+            raise InvalidDiagnosisError(
+                "diagnosis must be a valid DiagnosisResult"
+            ) from exc
         if not _valid_deployment_resource_key(context.resource_key):
             return PlanningResult(
                 status=PlanningStatus.NO_ACTION,
@@ -456,15 +447,32 @@ class RemediationPlanner:
                 diagnosis.confidence,
             )
 
-        proposal = await self._provider.generate_remediation(
+        try:
+            prepared = prepare_evidence(context)
+        except ValueError as exc:
+            raise InvalidIncidentContextError(
+                "incident evidence could not be safely prepared"
+            ) from exc
+        provider_request = ProviderRemediationRequest.from_context(
             context,
             diagnosis,
+            prepared,
         )
+
+        proposal = await self._provider.generate_remediation(provider_request)
 
         if not isinstance(proposal, RemediationProposal):
             raise InvalidRemediationProposalError(
                 "LLM provider must return a RemediationProposal"
             )
+        try:
+            proposal = RemediationProposal.model_validate(
+                proposal.model_dump(mode="python")
+            )
+        except ValidationError as exc:
+            raise InvalidRemediationProposalError(
+                "LLM provider must return a valid RemediationProposal"
+            ) from exc
         if proposal.target_resource_key != context.resource_key:
             raise ResourceTargetMismatchError(
                 "Remediation proposal target does not match incident resource"
@@ -496,6 +504,7 @@ class RemediationPlanner:
 
         justified, reason_code = _validate_restart_justification(
             context,
+            prepared,
             proposal,
         )
         if not justified:

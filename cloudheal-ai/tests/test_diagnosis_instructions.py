@@ -9,6 +9,7 @@ from cloudheal_ai.diagnosis.instructions import (
     DIAGNOSIS_SYSTEM_INSTRUCTIONS,
     build_diagnosis_request,
 )
+from cloudheal_ai.llm.providers.models import ProviderIncidentRequest
 
 
 def make_prepared_evidence(**updates):
@@ -19,7 +20,9 @@ def make_prepared_evidence(**updates):
         "classification": "DEPLOYMENT_DEGRADED",
     }
     context_values.update(updates)
-    return prepare_evidence(IncidentContext(**context_values))
+    return ProviderIncidentRequest.from_context(
+        IncidentContext(**context_values)
+    )
 
 
 def test_request_has_exact_top_level_fields():
@@ -32,6 +35,7 @@ def test_request_has_exact_top_level_fields():
     assert set(request) == {
         "instruction_version",
         "system_instructions",
+        "target_resource_key",
         "evidence",
     }
     assert request["instruction_version"] == (
@@ -52,18 +56,25 @@ def test_request_serializes_evidence_with_json_mode():
 
     request = build_diagnosis_request(evidence)
 
-    assert request["evidence"] == evidence.model_dump(mode="json")
+    assert request["target_resource_key"] == (
+        "kubernetes:deployment:default:api"
+    )
+    assert request["evidence"] == (
+        evidence.prepared_evidence.model_dump(mode="json")
+    )
 
 
 def test_request_does_not_mutate_evidence():
     evidence = make_prepared_evidence(
         evidence={"nested": {"value": 1}},
     )
-    original = copy.deepcopy(evidence.model_dump(mode="json"))
+    original = copy.deepcopy(
+        evidence.prepared_evidence.model_dump(mode="json")
+    )
 
     build_diagnosis_request(evidence)
 
-    assert evidence.model_dump(mode="json") == original
+    assert evidence.prepared_evidence.model_dump(mode="json") == original
 
 
 def test_request_is_deterministic():
@@ -120,18 +131,24 @@ def test_prompt_injection_remains_in_evidence_not_instructions():
 
 
 def test_truncation_metadata_is_preserved_in_request():
+    context = IncidentContext(
+        incident_id=42,
+        resource_key="kubernetes:deployment:default:api",
+        status="OPEN",
+        classification="DEPLOYMENT_DEGRADED",
+        evidence={"large": "x" * 1000},
+    )
     truncated = prepare_evidence(
-        IncidentContext(
-            incident_id=42,
-            resource_key="kubernetes:deployment:default:api",
-            status="OPEN",
-            classification="DEPLOYMENT_DEGRADED",
-            evidence={"large": "x" * 1000},
-        ),
+        context,
         EvidenceLimits(max_serialized_bytes=1500),
     )
 
-    request = build_diagnosis_request(truncated)
+    request = build_diagnosis_request(
+        ProviderIncidentRequest.from_prepared_evidence(
+            context.resource_key,
+            truncated,
+        )
+    )
 
     assert "truncation" in request["evidence"]
     assert request["evidence"]["truncation"]["omitted_count"] >= 1

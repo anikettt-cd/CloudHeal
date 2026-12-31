@@ -5,10 +5,13 @@ from cloudheal_ai.diagnosis.context import (
 from cloudheal_ai.diagnosis.instructions import build_diagnosis_request
 from cloudheal_ai.diagnosis.evidence import EvidenceLimits, prepare_evidence
 from cloudheal_ai.diagnosis.models import DiagnosisResult
+from cloudheal_ai.llm.providers.models import ProviderIncidentRequest
 
 
 def prepare_scenario(context):
-    return build_diagnosis_request(prepare_evidence(context))
+    return build_diagnosis_request(
+        ProviderIncidentRequest.from_context(context)
+    )
 
 
 def test_crash_loop_backoff_scenario_preserves_restart_evidence():
@@ -217,7 +220,12 @@ def test_truncated_scenario_preserves_truncation_metadata():
         context,
         EvidenceLimits(max_serialized_bytes=1000),
     )
-    request = build_diagnosis_request(evidence)
+    request = build_diagnosis_request(
+        ProviderIncidentRequest.from_prepared_evidence(
+            context.resource_key,
+            evidence,
+        )
+    )
 
     assert request["evidence"]["truncation"]["omitted_count"] >= 1
     assert "truncation" in request["system_instructions"].lower()

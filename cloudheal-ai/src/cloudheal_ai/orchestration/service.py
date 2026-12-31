@@ -1,6 +1,14 @@
+from pydantic import ValidationError
+
 from cloudheal_ai.diagnosis.context import IncidentContext
+from cloudheal_ai.diagnosis.evidence import (
+    validate_evidence_input_complexity,
+)
 from cloudheal_ai.diagnosis.models import DiagnosisResult
-from cloudheal_ai.llm.providers.base import LLMProvider
+from cloudheal_ai.llm.providers.base import (
+    LLMProvider,
+    ProviderIncidentRequest,
+)
 from cloudheal_ai.orchestration.models import (
     IncidentOrchestrationResult,
     IncidentOrchestrationStatus,
@@ -32,13 +40,42 @@ class IncidentOrchestrator:
             raise InvalidIncidentContextError(
                 "context must be an IncidentContext"
             )
+        try:
+            validate_evidence_input_complexity(context)
+        except ValueError as exc:
+            raise InvalidIncidentContextError(
+                "incident evidence could not be safely prepared"
+            ) from exc
+        try:
+            context = IncidentContext.model_validate(
+                context.model_dump(mode="python")
+            )
+        except ValidationError as exc:
+            raise InvalidIncidentContextError(
+                "context must be a valid IncidentContext"
+            ) from exc
 
-        diagnosis = await self._provider.generate_diagnosis(context)
+        try:
+            request = ProviderIncidentRequest.from_context(context)
+        except ValueError as exc:
+            raise InvalidIncidentContextError(
+                "incident evidence could not be safely prepared"
+            ) from exc
+
+        diagnosis = await self._provider.generate_diagnosis(request)
 
         if not isinstance(diagnosis, DiagnosisResult):
             raise InvalidDiagnosisError(
                 "LLM provider must return a DiagnosisResult"
             )
+        try:
+            diagnosis = DiagnosisResult.model_validate(
+                diagnosis.model_dump(mode="python")
+            )
+        except ValidationError as exc:
+            raise InvalidDiagnosisError(
+                "LLM provider must return a valid DiagnosisResult"
+            ) from exc
 
         if diagnosis.confidence < MINIMUM_PLANNING_CONFIDENCE:
             return IncidentOrchestrationResult(

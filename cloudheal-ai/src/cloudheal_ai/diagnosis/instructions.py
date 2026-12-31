@@ -1,6 +1,10 @@
+import json
 from typing import Any
 
-from cloudheal_ai.diagnosis.evidence import PreparedEvidence
+from cloudheal_ai.llm.providers.models import (
+    MAX_PROVIDER_REQUEST_BYTES,
+    ProviderIncidentRequest,
+)
 
 
 DIAGNOSIS_INSTRUCTIONS_VERSION = "1.0"
@@ -40,14 +44,26 @@ supporting_evidence, missing_information, and requires_human_review.
 
 
 def build_diagnosis_request(
-    evidence: PreparedEvidence,
+    request: ProviderIncidentRequest,
 ) -> dict[str, Any]:
     """Build a deterministic, provider-neutral diagnostic request payload."""
-    if not isinstance(evidence, PreparedEvidence):
-        raise TypeError("evidence must be a PreparedEvidence")
+    if not isinstance(request, ProviderIncidentRequest):
+        raise TypeError("request must be a ProviderIncidentRequest")
 
-    return {
+    payload = {
         "instruction_version": DIAGNOSIS_INSTRUCTIONS_VERSION,
         "system_instructions": DIAGNOSIS_SYSTEM_INSTRUCTIONS,
-        "evidence": evidence.model_dump(mode="json"),
+        "target_resource_key": request.target_resource_key,
+        "evidence": request.prepared_evidence.model_dump(mode="json"),
     }
+    serialized_size = len(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    if serialized_size > MAX_PROVIDER_REQUEST_BYTES:
+        raise ValueError("Diagnosis provider request exceeds the byte limit")
+    return payload

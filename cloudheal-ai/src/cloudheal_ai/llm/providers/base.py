@@ -1,8 +1,11 @@
 from typing import Protocol, runtime_checkable
 
-from cloudheal_ai.diagnosis.context import IncidentContext
 from cloudheal_ai.diagnosis.models import DiagnosisResult
 from cloudheal_ai.planning.models import RemediationProposal
+from cloudheal_ai.llm.providers.models import (
+    ProviderIncidentRequest,
+    ProviderRemediationRequest,
+)
 
 
 @runtime_checkable
@@ -13,7 +16,8 @@ class LLMProvider(Protocol):
 
     - parse provider-specific responses internally;
     - validate and return only CloudHeal domain models;
-    - treat incident evidence as untrusted data;
+    - consume only bounded provider request models;
+    - treat all request evidence as untrusted data;
     - raise CloudHeal provider exceptions for provider failures;
     - never execute Kubernetes or recovery operations.
 
@@ -22,15 +26,14 @@ class LLMProvider(Protocol):
 
     async def generate_diagnosis(
         self,
-        context: IncidentContext,
+        request: ProviderIncidentRequest,
     ) -> DiagnosisResult:
-        """Analyze incident evidence and return a structured diagnosis."""
+        """Analyze bounded, sanitized provider evidence."""
         ...
 
     async def generate_remediation(
         self,
-        context: IncidentContext,
-        diagnosis: DiagnosisResult,
+        request: ProviderRemediationRequest,
     ) -> RemediationProposal:
         """Propose remediation without authorizing or executing it."""
         ...

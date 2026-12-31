@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "CloudHeal AI diagnosis and remediation planning"
 requires-python = ">=3.11"
 dependencies = [
+    "google-genai>=3.0.0,<4.0.0",
+    "groq>=1.7.0,<2.0.0",
     "pydantic>=2.13.5",
 ]
 

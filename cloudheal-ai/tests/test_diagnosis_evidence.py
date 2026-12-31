@@ -346,6 +346,97 @@ def test_nested_non_finite_evidence_value_is_rejected():
         prepare_evidence(context)
 
 
+def test_unsupported_evidence_objects_are_rejected_without_stringifying():
+    class SecretObject:
+        def __str__(self):
+            return "password=do-not-leak"
+
+    context = make_context(evidence={"external": SecretObject()})
+
+    with pytest.raises(
+        ValueError,
+        match="unsupported value type",
+    ):
+        prepare_evidence(context)
+
+
+def test_unsupported_mapping_keys_are_rejected_without_stringifying():
+    class SecretKey:
+        def __str__(self):
+            raise AssertionError("unsupported mapping keys must not stringify")
+
+    context = make_context(evidence={"external": "value"})
+    context.evidence[SecretKey()] = "secret"
+
+    with pytest.raises(
+        ValueError,
+        match="unsupported mapping key type",
+    ):
+        prepare_evidence(context)
+
+
+def test_secret_values_inside_sets_are_sanitized_deterministically():
+    context = make_context(
+        evidence={
+            "observations": {
+                "password=set-secret-value",
+                "Authorization: Bearer set-bearer-secret",
+                ("cookie: tuple-cookie-secret",),
+            }
+        }
+    )
+
+    first = prepare_evidence(context)
+    second = prepare_evidence(context)
+    value = next(
+        item.value for item in first.items if item.key == "observations"
+    )
+    serialized = first.model_dump_json()
+
+    assert "set-secret-value" not in serialized
+    assert "set-bearer-secret" not in serialized
+    assert "tuple-cookie-secret" not in serialized
+    assert "[REDACTED]" in serialized
+    assert value == next(
+        item.value for item in second.items if item.key == "observations"
+    )
+
+
+def test_evidence_processing_rejects_excessive_nesting():
+    nested = {}
+    cursor = nested
+    for _ in range(70):
+        cursor["nested"] = {}
+        cursor = cursor["nested"]
+
+    with pytest.raises(ValueError, match="nesting limit"):
+        prepare_evidence(make_context(evidence=nested))
+
+
+def test_evidence_processing_rejects_excessive_node_count():
+    context = make_context(
+        evidence={"items": list(range(50_001))}
+    )
+
+    with pytest.raises(ValueError, match="processing budget"):
+        prepare_evidence(context)
+
+
+def test_evidence_processing_rejects_excessive_text_before_sanitizing():
+    context = make_context(evidence={"message": "x" * 1_048_577})
+
+    with pytest.raises(ValueError, match="processing budget"):
+        prepare_evidence(context)
+
+
+def test_recursive_evidence_is_rejected_without_unbounded_traversal():
+    recursive = {}
+    recursive["self"] = recursive
+
+    with pytest.raises(ValueError, match="recursive structure"):
+        prepare_evidence(make_context(evidence=recursive))
+
+
 def test_finite_numeric_evidence_values_are_preserved():
     context = make_context(
         evidence={
@@ -539,6 +630,92 @@ def test_multiple_normal_pods_do_not_create_false_contradictions():
         }
         for contradiction in prepared.contradictions
     )
+
+
+@pytest.mark.parametrize(
+    "secret_text",
+    [
+        "password=supersecret",
+        "passwd: hunter2",
+        "passphrase: spaces and, punctuation!",
+        "api key = key with spaces",
+        "refresh token: token-secret-value",
+        "secret=embedded-secret-value",
+        "client_secret=client-secret-value",
+        "private_key: private-key-value",
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
+        "Basic dXNlcjpwYXNzd29yZA==",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature",
+        "postgresql://user:databasepassword@db.example.com/app",
+        "-----BEGIN PRIVATE KEY-----secret-----END PRIVATE KEY-----",
+        "-----BEGIN CERTIFICATE-----secret-----END CERTIFICATE-----",
+        "session_cookie=session-secret-value",
+    ],
+)
+def test_embedded_secret_formats_are_redacted(secret_text):
+    context = make_context(
+        evidence={
+            "message": secret_text,
+            "nested": [
+                {"password": "nestedsecret"},
+                {"authorization": "Basic dXNlcjpwYXNzd29yZA=="},
+            ],
+        }
+    )
+
+    prepared = prepare_evidence(context)
+    serialized = prepared.model_dump_json()
+
+    assert secret_text not in serialized
+    assert "supersecret" not in serialized
+    assert "hunter2" not in serialized
+    assert "abcdefghijklmnopqrst" not in serialized
+    assert "dXNlcjpwYXNzd29yZA==" not in serialized
+    assert "databasepassword" not in serialized
+    assert "session-secret-value" not in serialized
+    assert "nestedsecret" not in serialized
+
+
+def test_embedded_secret_values_with_spaces_and_punctuation_are_redacted():
+    context = make_context(
+        evidence={
+            "message": (
+                "password=p@ss word, status=degraded; retry=2"
+            ),
+            "additional_message": "password=comma,inside;still-secret",
+            "session_id": "session-identifier-value",
+            "headers": (
+                "Set-Cookie: session=secret-cookie; HttpOnly; Secure"
+            ),
+            "private_material": (
+                "-----BEGIN DSA PRIVATE KEY-----private"
+                "-----END DSA PRIVATE KEY-----"
+            ),
+            "password=leaked-key-name": "ordinary",
+        },
+        kubernetes=KubernetesEvidence(
+            errors={"password=leaked-error-key": "lookup failed"}
+        ),
+    )
+
+    prepared = prepare_evidence(context)
+    values = {item.key: item.value for item in prepared.items}
+    serialized = prepared.model_dump_json()
+
+    assert values["message"] == (
+        "password=[REDACTED], status=degraded; retry=2"
+    )
+    assert values["additional_message"] == "password=[REDACTED]"
+    assert values["session_id"] == "[REDACTED]"
+    assert values["headers"] == "Set-Cookie: [REDACTED]"
+    assert values["private_material"] == "[REDACTED]"
+    assert "leaked-key-name" not in serialized
+    assert "p@ss word" not in serialized
+    assert "comma,inside;still-secret" not in serialized
+    assert "secret-cookie" not in serialized
+    assert "private-----END" not in serialized
+    assert "leaked-error-key" not in serialized
+    assert "status=degraded" in serialized
 
 
 def test_output_is_deterministic_across_calls():
