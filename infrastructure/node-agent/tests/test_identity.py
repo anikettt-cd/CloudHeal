@@ -1,3 +1,5 @@
+import os
+import stat
 import uuid
 from pathlib import Path
 
@@ -37,3 +39,18 @@ def test_empty_identity_file_is_replaced(tmp_path, monkeypatch):
 
     uuid.UUID(node_id)
     assert identity_file.read_text(encoding="utf-8").strip() == node_id
+
+
+def test_persisted_identity_has_restricted_posix_permissions(
+    tmp_path,
+    monkeypatch,
+):
+    if os.name != "posix":
+        return
+    identity_file = tmp_path / "cloudheal" / "node_id"
+    monkeypatch.setattr(identity, "IDENTITY_FILE", identity_file)
+
+    identity.get_node_id()
+
+    assert stat.S_IMODE(identity_file.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(identity_file.stat().st_mode) == 0o600

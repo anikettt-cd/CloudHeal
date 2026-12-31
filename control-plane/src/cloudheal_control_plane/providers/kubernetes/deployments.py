@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 from kubernetes import client
 from kubernetes.client.rest import ApiException
 
@@ -9,9 +11,19 @@ from .validation import (
 )
 
 
-def _load_kubernetes_config() -> None:
-    """Load Kubernetes configuration through the shared provider client."""
-    return kubernetes_client.load_kubernetes_config()
+def _load_kubernetes_config():
+    """Create an isolated Kubernetes client for authorized mutations."""
+    return kubernetes_client.new_kubernetes_api_client("admin")
+
+
+@contextmanager
+def _admin_api_client():
+    api_client = _load_kubernetes_config()
+    try:
+        yield api_client
+    finally:
+        if api_client is not None:
+            api_client.close()
 
 
 def _name(value: str, field_name: str, *, namespace: bool = False) -> str:
@@ -32,33 +44,39 @@ def create_deployment(namespace, name, image, replicas=1, container_port=80):
     if container_port < 1 or container_port > 65535:
         raise ValueError("container_port must be between 1 and 65535")
 
-    _load_kubernetes_config()
-    apps_api = client.AppsV1Api()
-
-    apps_api.create_namespaced_deployment(
-        namespace=ns,
-        body={
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {"name": nm, "namespace": ns, "labels": {"app": nm}},
-            "spec": {
-                "replicas": replicas,
-                "selector": {"matchLabels": {"app": nm}},
-                "template": {
-                    "metadata": {"labels": {"app": nm}},
-                    "spec": {
-                        "containers": [
-                            {
-                                "name": nm,
-                                "image": image,
-                                "ports": [{"containerPort": container_port}],
-                            }
-                        ]
+    with _admin_api_client() as api_client:
+        apps_api = client.AppsV1Api(api_client=api_client)
+        apps_api.create_namespaced_deployment(
+            namespace=ns,
+            body={
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": nm,
+                    "namespace": ns,
+                    "labels": {"app": nm},
+                },
+                "spec": {
+                    "replicas": replicas,
+                    "selector": {"matchLabels": {"app": nm}},
+                    "template": {
+                        "metadata": {"labels": {"app": nm}},
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": nm,
+                                    "image": image,
+                                    "ports": [
+                                        {"containerPort": container_port}
+                                    ],
+                                }
+                            ]
+                        },
                     },
                 },
             },
-        },
-    )
+            _request_timeout=(5, 20),
+        )
 
     return {
         "namespace": ns,
@@ -77,14 +95,14 @@ def scale_deployment(namespace, name, replicas):
     if replicas < 0 or replicas > 20:
         raise ValueError("replicas must be between 0 and 20")
 
-    _load_kubernetes_config()
-    apps_api = client.AppsV1Api()
-
-    apps_api.patch_namespaced_deployment(
-        name=nm,
-        namespace=ns,
-        body={"spec": {"replicas": replicas}},
-    )
+    with _admin_api_client() as api_client:
+        apps_api = client.AppsV1Api(api_client=api_client)
+        apps_api.patch_namespaced_deployment(
+            name=nm,
+            namespace=ns,
+            body={"spec": {"replicas": replicas}},
+            _request_timeout=(5, 20),
+        )
 
     return {"namespace": ns, "deployment": nm, "replicas": replicas, "accepted": True}
 
@@ -93,10 +111,13 @@ def delete_deployment(namespace, name):
     ns = _name(namespace, "namespace", namespace=True)
     nm = _name(name, "name")
 
-    _load_kubernetes_config()
-    apps_api = client.AppsV1Api()
-
-    apps_api.delete_namespaced_deployment(name=nm, namespace=ns)
+    with _admin_api_client() as api_client:
+        apps_api = client.AppsV1Api(api_client=api_client)
+        apps_api.delete_namespaced_deployment(
+            name=nm,
+            namespace=ns,
+            _request_timeout=(5, 20),
+        )
 
     # CloudHeal creates a same-named Service with each Deployment. Remove it
     # only when ownership can be established; missing or foreign Services are
@@ -128,25 +149,38 @@ def delete_service(namespace, name):
     ns = _name(namespace, "namespace", namespace=True)
     nm = _name(name, "name")
 
-    _load_kubernetes_config()
-    core_api = client.CoreV1Api()
+    with _admin_api_client() as api_client:
+        core_api = client.CoreV1Api(api_client=api_client)
 
-    try:
-        service = core_api.read_namespaced_service(name=nm, namespace=ns)
-    except ApiException as exc:
-        if exc.status == 404:
-            return {"namespace": ns, "service": nm, "deleted": True}
-        raise
+        try:
+            service = core_api.read_namespaced_service(
+                name=nm,
+                namespace=ns,
+                _request_timeout=(5, 20),
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return {"namespace": ns, "service": nm, "deleted": True}
+            raise
 
-    if not _service_is_cloudheal_owned(service, nm):
-        return {"namespace": ns, "service": nm, "deleted": False, "reason": "not_owned"}
+        if not _service_is_cloudheal_owned(service, nm):
+            return {
+                "namespace": ns,
+                "service": nm,
+                "deleted": False,
+                "reason": "not_owned",
+            }
 
-    try:
-        core_api.delete_namespaced_service(name=nm, namespace=ns)
-    except ApiException as exc:
-        if exc.status == 404:
-            return {"namespace": ns, "service": nm, "deleted": True}
-        raise
+        try:
+            core_api.delete_namespaced_service(
+                name=nm,
+                namespace=ns,
+                _request_timeout=(5, 20),
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return {"namespace": ns, "service": nm, "deleted": True}
+            raise
 
     return {"namespace": ns, "service": nm, "deleted": True}
 
@@ -162,27 +196,36 @@ def create_service(namespace, name, selector, port, target_port, service_type="N
     if port < 1 or port > 65535 or target_port < 1 or target_port > 65535:
         raise ValueError("port and target_port must be between 1 and 65535")
 
-    _load_kubernetes_config()
-    core_api = client.CoreV1Api()
-
-    created = core_api.create_namespaced_service(
-        namespace=ns,
-        body={
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": {
-                "name": nm,
-                "namespace": ns,
-                "labels": {"app": nm, "cloudheal.io/managed-by": "cloudheal"},
-                "annotations": {"cloudheal.io/managed-by": "cloudheal"},
+    with _admin_api_client() as api_client:
+        core_api = client.CoreV1Api(api_client=api_client)
+        created = core_api.create_namespaced_service(
+            namespace=ns,
+            body={
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {
+                    "name": nm,
+                    "namespace": ns,
+                    "labels": {
+                        "app": nm,
+                        "cloudheal.io/managed-by": "cloudheal",
+                    },
+                    "annotations": {"cloudheal.io/managed-by": "cloudheal"},
+                },
+                "spec": {
+                    "type": service_type,
+                    "selector": selector,
+                    "ports": [
+                        {
+                            "port": port,
+                            "targetPort": target_port,
+                            "protocol": "TCP",
+                        }
+                    ],
+                },
             },
-            "spec": {
-                "type": service_type,
-                "selector": selector,
-                "ports": [{"port": port, "targetPort": target_port, "protocol": "TCP"}],
-            },
-        },
-    )
+            _request_timeout=(5, 20),
+        )
 
     node_port = None
 
@@ -206,25 +249,33 @@ def create_service(namespace, name, selector, port, target_port, service_type="N
 def ensure_namespace(namespace):
     ns = _name(namespace, "namespace", namespace=True)
 
-    _load_kubernetes_config()
-    core_api = client.CoreV1Api()
-
-    try:
-        core_api.read_namespace(name=ns)
-        created = False
-    except ApiException as exc:
-        if exc.status != 404:
-            raise
+    with _admin_api_client() as api_client:
+        core_api = client.CoreV1Api(api_client=api_client)
 
         try:
-            core_api.create_namespace(
-                body={"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns}}
+            core_api.read_namespace(
+                name=ns,
+                _request_timeout=(5, 20),
             )
-            created = True
+            created = False
         except ApiException as exc:
-            if exc.status == 409:
-                created = False
-            else:
+            if exc.status != 404:
                 raise
+
+            try:
+                core_api.create_namespace(
+                    body={
+                        "apiVersion": "v1",
+                        "kind": "Namespace",
+                        "metadata": {"name": ns},
+                    },
+                    _request_timeout=(5, 20),
+                )
+                created = True
+            except ApiException as exc:
+                if exc.status == 409:
+                    created = False
+                else:
+                    raise
 
     return {"namespace": ns, "created": created}

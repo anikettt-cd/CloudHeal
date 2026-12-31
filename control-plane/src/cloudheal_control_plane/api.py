@@ -1,18 +1,27 @@
 import asyncio
 import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
-from fastapi import FastAPI, HTTPException, status
-from cloudheal_control_plane.database import initialize_database, list_incident_history
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse, PlainTextResponse
+from cloudheal_control_plane.database import (
+    get_connection,
+    initialize_database,
+    list_incident_history,
+    resolve_uncertain_recovery_attempt,
+)
 from kubernetes.client.rest import ApiException
 from kubernetes import config
 from cloudheal_control_plane.providers.kubernetes.discovery import (
     KubernetesAuthenticationError,
     KubernetesAuthorizationError,
+    KubernetesApiError,
     KubernetesConfigurationError,
     KubernetesConnectivityError,
     KubernetesDiscoveryError,
+    KubernetesNotFoundError,
     KubernetesTimeoutError,
 )
 from cloudheal_control_plane.infrastructure.incident_detector import (
@@ -20,6 +29,9 @@ from cloudheal_control_plane.infrastructure.incident_detector import (
 )
 from cloudheal_control_plane.infrastructure.incident_monitor import (
     incident_monitor_loop,
+)
+from cloudheal_control_plane.infrastructure.async_utils import (
+    run_blocking_to_completion,
 )
 from cloudheal_control_plane.persistence import recovery_attempt_store
 from cloudheal_control_plane.self_healing.recovery_executor import execute_recovery
@@ -56,7 +68,36 @@ from cloudheal_control_plane.registry import (
     heartbeat_node,
     register_node,
 )
+from cloudheal_control_plane.security import (
+    ApiRole,
+    ApiPrincipal,
+    NodePrincipal,
+    RequestBodyLimitMiddleware,
+    RequestMetrics,
+    RequestMetricsMiddleware,
+    require_api_role,
+    require_node_identity,
+)
 logger = logging.getLogger(__name__)
+
+_read_access = Depends(require_api_role(ApiRole.READ_ONLY))
+_admin_access = Depends(require_api_role(ApiRole.ADMIN))
+RECOVERY_RECONCILIATION_INTERVAL_SECONDS = 15
+
+
+async def _recovery_reconciliation_loop() -> None:
+    while True:
+        try:
+            result = await run_blocking_to_completion(
+                reconcile_recovery_attempts,
+            )
+            logger.info("Recovery reconciliation completed: %s", result)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Recovery reconciliation failed (error_type=%s)",
+                type(exc).__name__,
+            )
+        await asyncio.sleep(RECOVERY_RECONCILIATION_INTERVAL_SECONDS)
 
 
 @asynccontextmanager
@@ -72,17 +113,10 @@ async def lifespan(app: FastAPI):
         )
     )
 
-    async def _recovery_reconciliation_startup() -> None:
-        try:
-            result = await asyncio.to_thread(reconcile_recovery_attempts)
-            print(f"[CloudHeal] Recovery reconciliation: {result}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[CloudHeal] Recovery reconciliation error: {exc}")
-
     background_tasks.append(
         asyncio.create_task(
-            _recovery_reconciliation_startup(),
-            name="recovery-reconciliation-startup",
+            _recovery_reconciliation_loop(),
+            name="recovery-reconciliation",
         )
     )
 
@@ -99,6 +133,22 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+request_metrics = RequestMetrics()
+app.add_middleware(RequestBodyLimitMiddleware)
+app.add_middleware(RequestMetricsMiddleware, metrics=request_metrics)
+
+
+@app.exception_handler(sqlite3.Error)
+async def database_unavailable_handler(request: Request, exc: sqlite3.Error):
+    logger.error(
+        "Control Plane database operation failed (error_type=%s)",
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Control Plane database is unavailable"},
+    )
+
 
 class NodeHeartbeat(BaseModel):
     system_info: dict[str, Any] | None = None
@@ -111,7 +161,7 @@ class KubernetesDeploymentCreate(BaseModel):
         max_length=253,
         pattern=r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$",
     )
-    image: str = Field(min_length=1)
+    image: str = Field(min_length=1, max_length=1024)
     replicas: int = Field(default=1, ge=1, le=20)
     container_port: int = Field(default=80, ge=1, le=65535)
     service_type: Literal["ClusterIP", "NodePort", "LoadBalancer"] = "NodePort"
@@ -129,7 +179,13 @@ class KubernetesDeploymentCreate(BaseModel):
 class KubernetesDeploymentScale(BaseModel):
     replicas: int = Field(ge=0, le=20)
 
-@app.get("/incidents/history")
+
+class RecoveryAttemptResolution(BaseModel):
+    reason: str = Field(min_length=10, max_length=1000)
+    acknowledge_possible_duplicate: Literal[True]
+
+
+@app.get("/incidents/history", dependencies=[_read_access])
 def incident_history(limit: int = 50):
     """Return recent incidents and their recovery attempts."""
     try:
@@ -146,6 +202,28 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/ready")
+def ready():
+    try:
+        with get_connection() as connection:
+            connection.execute("SELECT 1")
+    except (OSError, sqlite3.Error):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Control Plane dependencies are not ready",
+        ) from None
+    return {"status": "ready"}
+
+
+@app.get(
+    "/metrics",
+    dependencies=[_admin_access],
+    response_class=PlainTextResponse,
+)
+def metrics():
+    return request_metrics.render()
+
+
 # Node endpoints
 
 
@@ -155,7 +233,15 @@ def _public_node_record(node: NodeRecord) -> NodeRecord:
 
 
 @app.post("/nodes/register", response_model=NodeRecord)
-def register(node: NodeRecord):
+def register(
+    node: NodeRecord,
+    principal: NodePrincipal = Depends(require_node_identity),
+):
+    if node.node_id != principal.node_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Node identity does not match the authenticated agent",
+        )
     try:
         registered = register_node(node)
         return _public_node_record(registered)
@@ -166,12 +252,12 @@ def register(node: NodeRecord):
         ) from exc
 
 
-@app.get("/nodes", response_model=list[NodeRecord])
+@app.get("/nodes", response_model=list[NodeRecord], dependencies=[_read_access])
 def nodes():
     return [_public_node_record(node) for node in get_nodes()]
 
 
-@app.get("/nodes/{node_id}", response_model=NodeRecord)
+@app.get("/nodes/{node_id}", response_model=NodeRecord, dependencies=[_read_access])
 def node(node_id: str):
     result = get_node(node_id)
 
@@ -184,7 +270,16 @@ def node(node_id: str):
 
 
 @app.post("/nodes/{node_id}/heartbeat", response_model=NodeRecord)
-def heartbeat(node_id: str, request: NodeHeartbeat):
+def heartbeat(
+    node_id: str,
+    request: NodeHeartbeat,
+    principal: NodePrincipal = Depends(require_node_identity),
+):
+    if node_id != principal.node_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Node identity does not match the authenticated agent",
+        )
     result = heartbeat_node(
         node_id,
         system_info=request.system_info,
@@ -201,7 +296,10 @@ def heartbeat(node_id: str, request: NodeHeartbeat):
 
 
 
-@app.get("/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}")
+@app.get(
+    "/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}",
+    dependencies=[_read_access],
+)
 def inspect_kubernetes_deployment(namespace: str, name: str):
     try:
         return get_deployment_status(
@@ -211,6 +309,9 @@ def inspect_kubernetes_deployment(namespace: str, name: str):
 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    except KubernetesDiscoveryError as exc:
+        raise _kubernetes_discovery_http_exception(exc) from exc
 
     except ApiException as exc:
         if exc.status == 404:
@@ -231,7 +332,8 @@ def inspect_kubernetes_deployment(namespace: str, name: str):
         ) from exc
 
 @app.get(
-    "/incidents/kubernetes/namespaces/{namespace}/deployments/{name}"
+    "/incidents/kubernetes/namespaces/{namespace}/deployments/{name}",
+    dependencies=[_read_access],
 )
 def inspect_deployment_incident(namespace: str, name: str):
     try:
@@ -242,6 +344,9 @@ def inspect_deployment_incident(namespace: str, name: str):
 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    except KubernetesDiscoveryError as exc:
+        raise _kubernetes_discovery_http_exception(exc) from exc
 
     except ApiException as exc:
         if exc.status == 404:
@@ -262,8 +367,41 @@ def inspect_deployment_incident(namespace: str, name: str):
         ) from exc
 
 
+@app.post("/recovery-attempts/{attempt_id}/resolve-uncertain")
+def resolve_uncertain_attempt(
+    attempt_id: int,
+    request: RecoveryAttemptResolution,
+    http_request: Request,
+    principal: ApiPrincipal = Depends(require_api_role(ApiRole.ADMIN)),
+):
+    try:
+        result = resolve_uncertain_recovery_attempt(
+            attempt_id=attempt_id,
+            reason=request.reason,
+            actor_role=principal.role.value,
+            client_ip=(
+                http_request.client.host
+                if http_request.client is not None
+                else None
+            ),
+            acknowledge_possible_duplicate=(
+                request.acknowledge_possible_duplicate
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not result.get("updated"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=result,
+        )
+    return result
+
+
 @app.post(
-    "/incidents/kubernetes/namespaces/{namespace}/deployments/{name}/recover"
+    "/incidents/kubernetes/namespaces/{namespace}/deployments/{name}/recover",
+    dependencies=[_admin_access],
 )
 def recover_deployment(namespace: str, name: str):
     """Attempt policy-approved recovery of a currently degraded Deployment."""
@@ -286,6 +424,11 @@ def recover_deployment(namespace: str, name: str):
         )
 
         if not result.get("accepted"):
+            if result.get("reason_code") == "KUBERNETES_STATUS_UNAVAILABLE":
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Kubernetes status is unavailable; recovery was not started",
+                )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=result,
@@ -295,6 +438,9 @@ def recover_deployment(namespace: str, name: str):
 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    except KubernetesDiscoveryError as exc:
+        raise _kubernetes_discovery_http_exception(exc) from exc
 
     except ApiException as exc:
         if exc.status == 404:
@@ -316,7 +462,11 @@ def recover_deployment(namespace: str, name: str):
 
 
 
-@app.post("/infrastructure/kubernetes/namespaces/{namespace}/deployments", status_code=201)
+@app.post(
+    "/infrastructure/kubernetes/namespaces/{namespace}/deployments",
+    status_code=201,
+    dependencies=[_admin_access],
+)
 def create_kubernetes_deployment(namespace: str, request: KubernetesDeploymentCreate):
     deployment_created = False
     created_deployment_name = request.name
@@ -370,14 +520,16 @@ def _cleanup_created_deployment(namespace: str, name: str) -> None:
         delete_k8s_deployment(namespace=namespace, name=name)
     except Exception as cleanup_exc:  # pragma: no cover - best effort
         logger.warning(
-            "Failed to clean up Deployment %s/%s after partial application creation: %s",
-            namespace,
-            name,
-            cleanup_exc,
+            "Failed to clean up a Deployment after partial application "
+            "creation (error_type=%s)",
+            type(cleanup_exc).__name__,
         )
 
 
-@app.post("/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}/scale")
+@app.post(
+    "/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}/scale",
+    dependencies=[_admin_access],
+)
 def scale_kubernetes_deployment(namespace: str, name: str, request: KubernetesDeploymentScale):
     try:
         return scale_k8s_deployment(
@@ -395,7 +547,10 @@ def scale_kubernetes_deployment(namespace: str, name: str, request: KubernetesDe
         raise HTTPException(status_code=503, detail="Kubernetes configuration is unavailable") from exc
 
 
-@app.delete("/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}")
+@app.delete(
+    "/infrastructure/kubernetes/namespaces/{namespace}/deployments/{name}",
+    dependencies=[_admin_access],
+)
 def delete_kubernetes_deployment(namespace: str, name: str):
     try:
         return delete_k8s_deployment(namespace=namespace, name=name)
@@ -413,15 +568,27 @@ def _kubernetes_discovery_http_exception(exc: Exception):
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, KubernetesAuthenticationError):
-        return HTTPException(status_code=401, detail=str(exc))
+        return HTTPException(
+            status_code=401,
+            detail="Kubernetes authentication failed",
+        )
     if isinstance(exc, KubernetesAuthorizationError):
-        return HTTPException(status_code=403, detail=str(exc))
+        return HTTPException(
+            status_code=403,
+            detail="Kubernetes authorization failed",
+        )
     if isinstance(exc, KubernetesConfigurationError):
         return HTTPException(status_code=503, detail="Kubernetes configuration is unavailable")
     if isinstance(exc, KubernetesConnectivityError):
         return HTTPException(status_code=503, detail="Kubernetes API server is unavailable")
     if isinstance(exc, KubernetesTimeoutError):
         return HTTPException(status_code=504, detail="Kubernetes API request timed out")
+    if isinstance(exc, KubernetesNotFoundError):
+        return HTTPException(status_code=404, detail="Kubernetes resource not found")
+    if isinstance(exc, KubernetesApiError):
+        return HTTPException(status_code=502, detail="Kubernetes API request failed")
+    if isinstance(exc, KubernetesDiscoveryError):
+        return HTTPException(status_code=502, detail="Kubernetes discovery failed")
     if isinstance(exc, ApiException):
         if exc.status == 404:
             return HTTPException(status_code=404, detail="Kubernetes resource not found")
@@ -431,7 +598,7 @@ def _kubernetes_discovery_http_exception(exc: Exception):
     return HTTPException(status_code=500, detail="Kubernetes discovery failed")
 
 
-@app.get("/infrastructure/kubernetes/discovery")
+@app.get("/infrastructure/kubernetes/discovery", dependencies=[_read_access])
 def discover_kubernetes_cluster_endpoint(namespace: str | None = None, include_events: bool = True):
     try:
         return discover_kubernetes_cluster(namespace=namespace, include_events=include_events)
@@ -439,7 +606,7 @@ def discover_kubernetes_cluster_endpoint(namespace: str | None = None, include_e
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/cluster")
+@app.get("/infrastructure/kubernetes/cluster", dependencies=[_read_access])
 def discover_kubernetes_cluster_alias(namespace: str | None = None, include_events: bool = True):
     try:
         return discover_kubernetes_cluster(namespace=namespace, include_events=include_events)
@@ -447,7 +614,7 @@ def discover_kubernetes_cluster_alias(namespace: str | None = None, include_even
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/cluster/discovery")
+@app.get("/infrastructure/kubernetes/cluster/discovery", dependencies=[_read_access])
 def discover_kubernetes_cluster_alias_2(namespace: str | None = None, include_events: bool = True):
     try:
         return discover_kubernetes_cluster(namespace=namespace, include_events=include_events)
@@ -455,7 +622,7 @@ def discover_kubernetes_cluster_alias_2(namespace: str | None = None, include_ev
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/inventory")
+@app.get("/infrastructure/kubernetes/inventory", dependencies=[_read_access])
 def discover_kubernetes_inventory_endpoint(namespace: str | None = None, include_events: bool = True):
     try:
         return discover_kubernetes_cluster(namespace=namespace, include_events=include_events)
@@ -463,7 +630,7 @@ def discover_kubernetes_inventory_endpoint(namespace: str | None = None, include
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/version")
+@app.get("/infrastructure/kubernetes/version", dependencies=[_read_access])
 def get_kubernetes_version_endpoint():
     try:
         return get_kubernetes_version()
@@ -471,7 +638,7 @@ def get_kubernetes_version_endpoint():
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/connectivity")
+@app.get("/infrastructure/kubernetes/connectivity", dependencies=[_read_access])
 def get_kubernetes_connectivity_endpoint():
     try:
         return check_api_connectivity()
@@ -479,7 +646,7 @@ def get_kubernetes_connectivity_endpoint():
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/nodes")
+@app.get("/infrastructure/kubernetes/nodes", dependencies=[_read_access])
 def list_kubernetes_nodes_endpoint():
     try:
         return list_k8s_nodes()
@@ -487,7 +654,7 @@ def list_kubernetes_nodes_endpoint():
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/namespaces")
+@app.get("/infrastructure/kubernetes/namespaces", dependencies=[_read_access])
 def list_kubernetes_namespaces_endpoint():
     try:
         return list_k8s_namespaces()
@@ -495,7 +662,7 @@ def list_kubernetes_namespaces_endpoint():
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/pods")
+@app.get("/infrastructure/kubernetes/pods", dependencies=[_read_access])
 def list_kubernetes_pods_endpoint(namespace: str | None = None):
     try:
         return list_k8s_pods(namespace=namespace)
@@ -503,7 +670,7 @@ def list_kubernetes_pods_endpoint(namespace: str | None = None):
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/deployments")
+@app.get("/infrastructure/kubernetes/deployments", dependencies=[_read_access])
 def list_kubernetes_deployments_endpoint(namespace: str | None = None):
     try:
         return list_k8s_deployments(namespace=namespace)
@@ -511,7 +678,7 @@ def list_kubernetes_deployments_endpoint(namespace: str | None = None):
         raise _kubernetes_discovery_http_exception(exc) from exc
 
 
-@app.get("/infrastructure/kubernetes/events")
+@app.get("/infrastructure/kubernetes/events", dependencies=[_read_access])
 def list_kubernetes_events_endpoint(namespace: str | None = None):
     try:
         return list_k8s_events(namespace=namespace)

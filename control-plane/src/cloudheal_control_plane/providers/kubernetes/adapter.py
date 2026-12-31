@@ -3,6 +3,7 @@ from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
 from . import client as kubernetes_client
+from .discovery import _list_all_pages
 from .validation import (
     DNS_LABEL_RE as _DNS_LABEL_RE,
     DNS_SUBDOMAIN_RE as _DNS_SUBDOMAIN_RE,
@@ -18,12 +19,15 @@ def _resolve_kubeconfig_path() -> str:
     return kubernetes_client.resolve_kubeconfig_path()
 
 
-def _load_kubernetes_config() -> None:
-    """Load config through the legacy module binding for patch compatibility."""
-    config.load_kube_config(
-        config_file=_resolve_kubeconfig_path(),
-        persist_config=False,
-    )
+def _load_kubernetes_config(role: str = "discovery"):
+    """Load the selected permission role through a per-call client."""
+    if role == "discovery":
+        config.load_kube_config(
+            config_file=_resolve_kubeconfig_path(),
+            persist_config=False,
+        )
+        return None
+    return kubernetes_client.new_kubernetes_api_client(role)
 
 
 def _name(value: str, field_name: str, *, namespace: bool = False) -> str:
@@ -46,10 +50,16 @@ def get_deployment_status(namespace: str, name: str) -> dict:
     deployment = apps_api.read_namespaced_deployment(
         name=nm,
         namespace=ns,
+        _request_timeout=(5, 20),
     )
 
     spec = deployment.spec
     status = deployment.status
+    template = getattr(spec, "template", None)
+    template_metadata = getattr(template, "metadata", None)
+    template_annotations = (
+        getattr(template_metadata, "annotations", None) or {}
+    )
 
     # Find Pods belonging to this Deployment.
     selector = getattr(spec, "selector", None)
@@ -63,11 +73,13 @@ def get_deployment_status(namespace: str, name: str) -> dict:
             for key, value in match_labels.items()
         )
 
-        pods_response = core_api.list_namespaced_pod(
-            namespace=ns,
-            label_selector=label_selector,
+        pod_items = _list_all_pages(
+            lambda **parameters: core_api.list_namespaced_pod(
+                namespace=ns,
+                label_selector=label_selector,
+                **parameters,
+            )
         )
-        pod_items = pods_response.items
     else:
         pod_items = []
 
@@ -81,6 +93,9 @@ def get_deployment_status(namespace: str, name: str) -> dict:
                 "phase": pod_status.phase,
                 "pod_ip": pod_status.pod_ip,
                 "node_name": pod.spec.node_name,
+                "terminating": (
+                    getattr(pod.metadata, "deletion_timestamp", None) is not None
+                ),
                 "ready": all(
                     container.ready for container in container_statuses
                 ) if container_statuses else False,
@@ -109,11 +124,17 @@ def get_deployment_status(namespace: str, name: str) -> dict:
         "namespace": ns,
         "deployment": nm,
         "desired_replicas": spec.replicas or 0,
+        "replicas": getattr(status, "replicas", None) or 0,
         "ready_replicas": status.ready_replicas or 0,
         "available_replicas": status.available_replicas or 0,
         "updated_replicas": getattr(status, "updated_replicas", None) or 0,
         "generation": getattr(getattr(deployment, "metadata", None), "generation", None),
         "observed_generation": getattr(status, "observed_generation", None),
+        "template_restart_timestamp": (
+            template_annotations.get("cloudheal.io/restarted-at")
+            if isinstance(template_annotations, dict)
+            else None
+        ),
         "conditions": [
             {
                 "type": condition.type,
@@ -126,41 +147,48 @@ def get_deployment_status(namespace: str, name: str) -> dict:
         "pods": pods,
     }
 
-def restart_deployment(namespace: str, name: str) -> dict:
+def restart_deployment(
+    namespace: str,
+    name: str,
+    *,
+    restart_marker: str,
+) -> dict:
     """Trigger a Deployment rollout restart through the Kubernetes API."""
-
-    from datetime import UTC, datetime
 
     ns = _name(namespace, "namespace", namespace=True)
     nm = _name(name, "name")
+    if not restart_marker or len(restart_marker) > 256:
+        raise ValueError("restart_marker must contain 1 to 256 characters")
 
-    _load_kubernetes_config()
-
-    apps_api = client.AppsV1Api()
-    restarted_at = datetime.now(UTC).isoformat()
-
-    apps_api.patch_namespaced_deployment(
-        name=nm,
-        namespace=ns,
-        body={
-            "spec": {
-                "template": {
-                    "metadata": {
-                        "annotations": {
-                            "cloudheal.io/restarted-at": restarted_at,
+    api_client = _load_kubernetes_config("recovery")
+    try:
+        apps_api = client.AppsV1Api(api_client=api_client)
+        apps_api.patch_namespaced_deployment(
+            name=nm,
+            namespace=ns,
+            body={
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "annotations": {
+                                "cloudheal.io/restarted-at": restart_marker,
+                            }
                         }
                     }
                 }
-            }
-        },
-    )
+            },
+            _request_timeout=(5, 20),
+        )
 
-    return {
-        "namespace": ns,
-        "deployment": nm,
-        "restarted_at": restarted_at,
-        "accepted": True,
-    }
+        return {
+            "namespace": ns,
+            "deployment": nm,
+            "restarted_at": restart_marker,
+            "accepted": True,
+        }
+    finally:
+        if api_client is not None:
+            api_client.close()
 
 
 # Read-only Kubernetes discovery helpers (re-exported for backwards compatibility).

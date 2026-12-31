@@ -6,6 +6,11 @@ from kubernetes import config
 from kubernetes.client.rest import ApiException
 
 from cloudheal_control_plane.api import app
+from cloudheal_control_plane.providers.kubernetes.discovery import (
+    KubernetesAuthenticationError,
+    KubernetesTimeoutError,
+)
+from auth_helpers import api_headers
 
 
 def test_kubernetes_deployment_endpoint_returns_status():
@@ -23,7 +28,7 @@ def test_kubernetes_deployment_endpoint_returns_status():
         "cloudheal_control_plane.api.get_deployment_status",
         return_value=expected,
     ) as mock_get_status:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.get(
                 "/infrastructure/kubernetes/namespaces/"
                 "cloudheal-test/deployments/nginx-test"
@@ -43,7 +48,7 @@ def test_missing_deployment_returns_404():
         "cloudheal_control_plane.api.get_deployment_status",
         side_effect=ApiException(status=404, reason="Not Found"),
     ):
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.get(
                 "/infrastructure/kubernetes/namespaces/"
                 "cloudheal-test/deployments/missing"
@@ -61,7 +66,7 @@ def test_kubernetes_api_failure_returns_502():
             reason="Internal Server Error",
         ),
     ):
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.get(
                 "/infrastructure/kubernetes/namespaces/"
                 "cloudheal-test/deployments/nginx-test"
@@ -76,7 +81,7 @@ def test_missing_kubernetes_configuration_returns_503():
         "cloudheal_control_plane.api.get_deployment_status",
         side_effect=config.ConfigException("Kubeconfig unavailable"),
     ):
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.get(
                 "/infrastructure/kubernetes/namespaces/"
                 "cloudheal-test/deployments/nginx-test"
@@ -86,6 +91,43 @@ def test_missing_kubernetes_configuration_returns_503():
     assert response.json()["detail"] == (
         "Kubernetes configuration is unavailable"
     )
+
+
+def test_kubernetes_discovery_errors_are_sanitized_and_mapped():
+    with patch(
+        "cloudheal_control_plane.api.get_deployment_status",
+        side_effect=KubernetesAuthenticationError(
+            "sensitive-cluster-response",
+        ),
+    ):
+        with TestClient(app, headers=api_headers()) as client:
+            response = client.get(
+                "/infrastructure/kubernetes/namespaces/"
+                "cloudheal-test/deployments/nginx-test"
+            )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Kubernetes authentication failed"
+    assert "sensitive-cluster-response" not in response.text
+
+
+def test_kubernetes_timeout_is_returned_as_gateway_timeout():
+    with patch(
+        "cloudheal_control_plane.api.get_deployment_status",
+        side_effect=KubernetesTimeoutError(
+            "sensitive-server-and-request-detail",
+        ),
+    ):
+        with TestClient(app, headers=api_headers()) as client:
+            response = client.get(
+                "/infrastructure/kubernetes/namespaces/"
+                "cloudheal-test/deployments/nginx-test"
+            )
+
+    assert response.status_code == 504
+    assert response.json()["detail"] == "Kubernetes API request timed out"
+    assert "sensitive-server-and-request-detail" not in response.text
+
 
 def test_create_kubernetes_deployment_endpoint():
     deployment = {
@@ -111,7 +153,7 @@ def test_create_kubernetes_deployment_endpoint():
     ) as mock_deployment, patch(
         "cloudheal_control_plane.api.create_k8s_service", return_value=service
     ) as mock_service:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
                 json={"name": "demo-web", "image": "nginx:latest"},
@@ -141,7 +183,7 @@ def test_scale_kubernetes_deployment_endpoint():
     result = {"namespace": "cloudheal-test", "deployment": "demo-web", "replicas": 3, "accepted": True}
 
     with patch("cloudheal_control_plane.api.scale_k8s_deployment", return_value=result) as mock_scale:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments/demo-web/scale",
                 json={"replicas": 3},
@@ -160,7 +202,7 @@ def test_delete_kubernetes_deployment_endpoint():
     result = {"namespace": "cloudheal-test", "deployment": "demo-web", "deleted": True}
 
     with patch("cloudheal_control_plane.api.delete_k8s_deployment", return_value=result) as mock_delete:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.delete(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments/demo-web"
             )
@@ -186,7 +228,7 @@ def test_create_kubernetes_deployment_service_failure_cleans_up():
         "cloudheal_control_plane.api.create_k8s_service",
         side_effect=ApiException(status=500, reason="Internal Server Error"),
     ), patch("cloudheal_control_plane.api.delete_k8s_deployment") as mock_delete:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
                 json={"name": "demo-web", "image": "nginx:latest"},
@@ -215,7 +257,7 @@ def test_create_kubernetes_deployment_service_failure_cleanup_error_preserves_or
         "cloudheal_control_plane.api.delete_k8s_deployment",
         side_effect=RuntimeError("cleanup failed"),
     ) as mock_delete:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
                 json={"name": "demo-web", "image": "nginx:latest"},
@@ -230,7 +272,7 @@ def test_create_kubernetes_deployment_existing_deployment_conflict_does_not_clea
         "cloudheal_control_plane.api.create_k8s_deployment",
         side_effect=ApiException(status=409, reason="Conflict"),
     ), patch("cloudheal_control_plane.api.delete_k8s_deployment") as mock_delete:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
                 json={"name": "demo-web", "image": "nginx:latest"},
@@ -256,7 +298,7 @@ def test_create_kubernetes_deployment_existing_service_conflict_cleans_up():
         "cloudheal_control_plane.api.create_k8s_service",
         side_effect=ApiException(status=409, reason="Conflict"),
     ), patch("cloudheal_control_plane.api.delete_k8s_deployment") as mock_delete:
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
                 json={"name": "demo-web", "image": "nginx:latest"},
@@ -264,7 +306,7 @@ def test_create_kubernetes_deployment_existing_service_conflict_cleans_up():
 
     assert response.status_code == 409
 def test_create_kubernetes_deployment_validation_error():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": ""},
@@ -274,7 +316,7 @@ def test_create_kubernetes_deployment_validation_error():
 
 
 def test_create_kubernetes_deployment_invalid_name_returns_422():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "Invalid Name", "image": "nginx:latest"},
@@ -284,7 +326,7 @@ def test_create_kubernetes_deployment_invalid_name_returns_422():
 
 
 def test_create_kubernetes_deployment_whitespace_image_returns_422():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": "   "},
@@ -294,7 +336,7 @@ def test_create_kubernetes_deployment_whitespace_image_returns_422():
 
 
 def test_create_kubernetes_deployment_invalid_replicas_returns_422():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": "nginx:latest", "replicas": 0},
@@ -302,7 +344,7 @@ def test_create_kubernetes_deployment_invalid_replicas_returns_422():
 
     assert response.status_code == 422
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": "nginx:latest", "replicas": 21},
@@ -312,7 +354,7 @@ def test_create_kubernetes_deployment_invalid_replicas_returns_422():
 
 
 def test_create_kubernetes_deployment_invalid_ports_returns_422():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": "nginx:latest", "container_port": 0},
@@ -320,7 +362,7 @@ def test_create_kubernetes_deployment_invalid_ports_returns_422():
 
     assert response.status_code == 422
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": "nginx:latest", "service_port": 70000},
@@ -330,7 +372,7 @@ def test_create_kubernetes_deployment_invalid_ports_returns_422():
 
 
 def test_create_kubernetes_deployment_invalid_service_type_returns_422():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments",
             json={"name": "demo-web", "image": "nginx:latest", "service_type": "Invalid"},
@@ -340,7 +382,7 @@ def test_create_kubernetes_deployment_invalid_service_type_returns_422():
 
 
 def test_scale_kubernetes_deployment_invalid_replicas_returns_422():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments/demo-web/scale",
             json={"replicas": -1},
@@ -348,7 +390,7 @@ def test_scale_kubernetes_deployment_invalid_replicas_returns_422():
 
     assert response.status_code == 422
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.post(
             "/infrastructure/kubernetes/namespaces/cloudheal-test/deployments/demo-web/scale",
             json={"replicas": 21},
@@ -358,7 +400,7 @@ def test_scale_kubernetes_deployment_invalid_replicas_returns_422():
 
 
 def test_delete_kubernetes_deployment_invalid_namespace_returns_400():
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         response = client.delete(
             "/infrastructure/kubernetes/namespaces/Invalid%20Name/deployments/demo-web"
         )
@@ -369,7 +411,7 @@ def test_delete_kubernetes_deployment_invalid_namespace_returns_400():
 def test_create_kubernetes_deployment_invalid_namespace_returns_400():
     with patch("cloudheal_control_plane.api.ensure_k8s_namespace") as mock_namespace:
         mock_namespace.side_effect = ValueError("namespace is not a valid Kubernetes name")
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.post(
                 "/infrastructure/kubernetes/namespaces/Invalid%20Name/deployments",
                 json={"name": "demo-web", "image": "nginx:latest"},
@@ -380,7 +422,7 @@ def test_create_kubernetes_deployment_invalid_namespace_returns_400():
 def test_kubernetes_discovery_endpoint_returns_payload():
     expected = {"status": "ok", "connected": True, "nodes": []}
     with patch("cloudheal_control_plane.api.discover_kubernetes_cluster", return_value=expected):
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.get("/infrastructure/kubernetes/discovery")
     assert response.status_code == 200
     assert response.json() == expected
@@ -393,6 +435,6 @@ def test_kubernetes_discovery_auth_failure_returns_401():
 
     with patch("cloudheal_control_plane.api.discover_kubernetes_cluster",
                side_effect=KubernetesAuthenticationError("bad creds")):
-        with TestClient(app) as client:
+        with TestClient(app, headers=api_headers()) as client:
             response = client.get("/infrastructure/kubernetes/discovery")
     assert response.status_code == 401

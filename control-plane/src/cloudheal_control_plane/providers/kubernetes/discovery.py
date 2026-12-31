@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import socket
-from typing import Any
+from typing import Any, Callable
 
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
@@ -13,6 +13,9 @@ from .validation import validate_name
 
 
 _REAL_K8S_CLIENT = client
+KUBERNETES_REQUEST_TIMEOUT = (5, 20)
+KUBERNETES_LIST_PAGE_SIZE = 100
+MAX_KUBERNETES_LIST_PAGES = 50
 
 
 def _load_kubernetes_config() -> None:
@@ -132,6 +135,37 @@ def _call(func, *args, **kwargs):
         raise _map_exception(exc) from exc
 
 
+def _list_all_pages(fetch: Callable[..., Any]) -> list[Any]:
+    items: list[Any] = []
+    continue_token = None
+    seen_tokens: set[str] = set()
+
+    for _ in range(MAX_KUBERNETES_LIST_PAGES):
+        parameters = {
+            "limit": KUBERNETES_LIST_PAGE_SIZE,
+            "_request_timeout": KUBERNETES_REQUEST_TIMEOUT,
+        }
+        if continue_token:
+            parameters["_continue"] = continue_token
+
+        response = _call(fetch, **parameters)
+        items.extend(_attr(response, "items", []) or [])
+        metadata = _attr(response, "metadata")
+        next_token = _attr(metadata, "_continue")
+        if not next_token:
+            return items
+        if next_token in seen_tokens:
+            raise KubernetesApiError(
+                "Kubernetes resource pagination returned a repeated token"
+            )
+        seen_tokens.add(next_token)
+        continue_token = next_token
+
+    raise KubernetesApiError(
+        "Kubernetes resource list exceeded the configured page limit"
+    )
+
+
 def _condition_to_dict(condition):
     return {
         "type": _attr(condition, "type"),
@@ -146,7 +180,9 @@ def get_kubernetes_version():
     version_api = _k8s_client().VersionApi()
 
     def fetch():
-        return version_api.get_code()
+        return version_api.get_code(
+            _request_timeout=KUBERNETES_REQUEST_TIMEOUT,
+        )
 
     info = _call(fetch)
     return {
@@ -177,11 +213,10 @@ def list_nodes():
     _load_kubernetes_config()
     core_api = _k8s_client().CoreV1Api()
 
-    def fetch():
-        return core_api.list_node()
+    def fetch(**parameters):
+        return core_api.list_node(**parameters)
 
-    response = _call(fetch)
-    items = getattr(response, "items", None) or []
+    items = _list_all_pages(fetch)
 
     result = []
     for node in items:
@@ -229,11 +264,10 @@ def list_namespaces():
     _load_kubernetes_config()
     core_api = _k8s_client().CoreV1Api()
 
-    def fetch():
-        return core_api.list_namespace()
+    def fetch(**parameters):
+        return core_api.list_namespace(**parameters)
 
-    response = _call(fetch)
-    items = getattr(response, "items", None) or []
+    items = _list_all_pages(fetch)
 
     result = []
     for namespace in items:
@@ -267,13 +301,12 @@ def list_pods(namespace=None):
 
     core_api = _k8s_client().CoreV1Api()
 
-    def fetch():
+    def fetch(**parameters):
         if ns is None:
-            return core_api.list_pod_for_all_namespaces()
-        return core_api.list_namespaced_pod(namespace=ns)
+            return core_api.list_pod_for_all_namespaces(**parameters)
+        return core_api.list_namespaced_pod(namespace=ns, **parameters)
 
-    response = _call(fetch)
-    items = getattr(response, "items", None) or []
+    items = _list_all_pages(fetch)
 
     result = []
     for pod in items:
@@ -364,13 +397,15 @@ def list_deployments(namespace=None):
 
     apps_api = _k8s_client().AppsV1Api()
 
-    def fetch():
+    def fetch(**parameters):
         if ns is None:
-            return apps_api.list_deployment_for_all_namespaces()
-        return apps_api.list_namespaced_deployment(namespace=ns)
+            return apps_api.list_deployment_for_all_namespaces(**parameters)
+        return apps_api.list_namespaced_deployment(
+            namespace=ns,
+            **parameters,
+        )
 
-    response = _call(fetch)
-    items = getattr(response, "items", None) or []
+    items = _list_all_pages(fetch)
 
     result = []
     for deployment in items:
@@ -432,13 +467,12 @@ def list_events(namespace=None):
 
     core_api = _k8s_client().CoreV1Api()
 
-    def fetch():
+    def fetch(**parameters):
         if ns is None:
-            return core_api.list_event_for_all_namespaces()
-        return core_api.list_namespaced_event(namespace=ns)
+            return core_api.list_event_for_all_namespaces(**parameters)
+        return core_api.list_namespaced_event(namespace=ns, **parameters)
 
-    response = _call(fetch)
-    items = getattr(response, "items", None) or []
+    items = _list_all_pages(fetch)
 
     result = []
     for event in items:
@@ -491,7 +525,20 @@ def _collect_discovery_category(name, fetch, errors):
         return result if result is not None else []
     except Exception as exc:  # noqa: BLE001
         mapped = exc if isinstance(exc, KubernetesDiscoveryError) else _map_exception(exc)
-        errors[name] = str(mapped)
+        if isinstance(mapped, KubernetesAuthenticationError):
+            errors[name] = "Kubernetes authentication failed"
+        elif isinstance(mapped, KubernetesAuthorizationError):
+            errors[name] = "Kubernetes authorization failed"
+        elif isinstance(mapped, KubernetesConfigurationError):
+            errors[name] = "Kubernetes configuration is unavailable"
+        elif isinstance(mapped, KubernetesTimeoutError):
+            errors[name] = "Kubernetes API request timed out"
+        elif isinstance(mapped, KubernetesConnectivityError):
+            errors[name] = "Kubernetes API server is unavailable"
+        elif isinstance(mapped, KubernetesNotFoundError):
+            errors[name] = "Kubernetes resource was not found"
+        else:
+            errors[name] = "Kubernetes API request failed"
         return []
 
 

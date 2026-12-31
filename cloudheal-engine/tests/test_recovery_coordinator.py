@@ -37,22 +37,17 @@ def test_claims_recovery_without_executing_it():
     assert result["attempt_id"] == 12
     assert result["execution_started"] is False
 
-    store.claim_recovery_attempt.assert_called_once_with(
-        incident_id=7,
-        action="RESTART_DEPLOYMENT",
-        details={
-            "namespace": "default",
-            "deployment": "test-api",
-            "resource_key": "kubernetes:deployment:default:test-api",
-            "trigger": "manual",
-            "policy": {
-                "allowed": True,
-                "reason_code": "POLICY_APPROVED",
-                "reason": (
-                    "The action passed the current recovery policy checks."
-                ),
-            },
-        },
+    store.claim_recovery_attempt.assert_called_once()
+    claim = store.claim_recovery_attempt.call_args.kwargs
+    assert claim["incident_id"] == 7
+    assert claim["action"] == "RESTART_DEPLOYMENT"
+    assert claim["details"]["execution_protocol"] == 3
+    assert claim["details"]["execution"] == {
+        "stage": "INITIALIZING",
+        "restart_marker": result["restart_marker"],
+    }
+    assert claim["details"]["resource_key"] == (
+        "kubernetes:deployment:default:test-api"
     )
 
 

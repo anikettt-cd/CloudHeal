@@ -1,6 +1,14 @@
+import secrets
 from typing import Any
 
 from cloudheal_engine.recovery.ports import RecoveryAttemptStore
+
+
+def _new_restart_marker(preflight_marker: str | None) -> str:
+    while True:
+        marker = f"cloudheal-recovery-{secrets.token_urlsafe(32)}"
+        if marker != preflight_marker:
+            return marker
 
 
 def coordinate_recovery(
@@ -13,6 +21,7 @@ def coordinate_recovery(
     capacity_available: bool | None = None,
     capacity_required: bool = False,
     kubernetes_recovery_in_progress: bool = False,
+    preflight_restart_marker: str | None = None,
 ) -> dict[str, Any]:
     """Validate and claim a recovery attempt without executing remediation."""
 
@@ -77,12 +86,18 @@ def coordinate_recovery(
             "reason_code": "INVALID_INCIDENT_ID",
         }
 
+    restart_marker = _new_restart_marker(preflight_restart_marker)
     claim = recovery_store.claim_recovery_attempt(
         incident_id=incident_id,
         action=action,
         details={
+            "execution_protocol": 3,
             "namespace": namespace,
             "deployment": deployment_name,
+            "execution": {
+                "stage": "INITIALIZING",
+                "restart_marker": restart_marker,
+            },
             "resource_key": (
                 f"kubernetes:deployment:{namespace}:{deployment_name}"
             ),
@@ -112,4 +127,5 @@ def coordinate_recovery(
         "action": action,
         "status": "IN_PROGRESS",
         "execution_started": False,
+        "restart_marker": restart_marker,
     }

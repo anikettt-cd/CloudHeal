@@ -133,6 +133,37 @@ def test_namespaces_pods_deployments_events(mock_version, mock_core, mock_apps, 
     mock_core.return_value.list_event_for_all_namespaces.return_value = SimpleNamespace(items=[])
     assert list_events() == []
 
+
+@patch("cloudheal_control_plane.infrastructure.kubernetes_discovery._load_kubernetes_config")
+@patch("cloudheal_control_plane.infrastructure.kubernetes_discovery.client.CoreV1Api")
+def test_pod_listing_uses_bounded_pages_and_follows_continue_token(
+    mock_core,
+    _mock_config,
+):
+    mock_core.return_value.list_pod_for_all_namespaces.side_effect = [
+        SimpleNamespace(
+            items=[POD()],
+            metadata=SimpleNamespace(_continue="next-page"),
+        ),
+        SimpleNamespace(
+            items=[POD()],
+            metadata=SimpleNamespace(_continue=""),
+        ),
+    ]
+
+    assert len(list_pods()) == 2
+    calls = mock_core.return_value.list_pod_for_all_namespaces.call_args_list
+    assert calls[0].kwargs == {
+        "limit": 100,
+        "_request_timeout": (5, 20),
+    }
+    assert calls[1].kwargs == {
+        "limit": 100,
+        "_request_timeout": (5, 20),
+        "_continue": "next-page",
+    }
+
+
 @patch("cloudheal_control_plane.infrastructure.kubernetes_discovery._load_kubernetes_config")
 @patch("cloudheal_control_plane.infrastructure.kubernetes_discovery.client.AppsV1Api")
 @patch("cloudheal_control_plane.infrastructure.kubernetes_discovery.client.CoreV1Api")
@@ -204,7 +235,13 @@ def test_discover_cluster_partial_collection(monkeypatch):
                                 platform="linux", git_commit="abc", git_tree_state="clean")
 
     with patch.object(kd, "get_kubernetes_version", return_value={"git_version": "v1.36.5+k3s1"}), \
-         patch.object(kd, "list_nodes", side_effect=KubernetesAuthorizationError("forbidden")), \
+         patch.object(
+             kd,
+             "list_nodes",
+             side_effect=KubernetesAuthorizationError(
+                 "sensitive-cluster-response",
+             ),
+         ), \
          patch.object(kd, "list_namespaces", return_value=[]), \
          patch.object(kd, "list_pods", return_value=[]), \
          patch.object(kd, "list_deployments", return_value=[]), \
@@ -214,5 +251,7 @@ def test_discover_cluster_partial_collection(monkeypatch):
     assert result["status"] == "partial"
     assert result["partial"] is True
     assert "nodes" in result["errors"]
+    assert result["errors"]["nodes"] == "Kubernetes authorization failed"
+    assert "sensitive-cluster-response" not in str(result["errors"])
     assert result["nodes"] == []
     assert result["counts"]["nodes"] == 0

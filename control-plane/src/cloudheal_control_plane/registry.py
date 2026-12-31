@@ -101,8 +101,7 @@ def register_node(node: NodeRecord) -> NodeRecord:
 
         if conflict is not None:
             raise NodeIdentityConflictError(
-                "Another node ID already owns the "
-                f"hostname/address combination: {node.hostname}/{node.address}"
+                "Another registered node owns this identity combination"
             )
 
         connection.execute(
@@ -200,19 +199,17 @@ def refresh_node_statuses() -> None:
                     else "healthy"
                 )
 
-            connection.execute(
-                """
-                UPDATE nodes
-                SET status = ?
-                WHERE node_id = ?
-                """,
-                (new_status, row["node_id"]),
-            )
+            if previous_status != new_status:
+                connection.execute(
+                    """
+                    UPDATE nodes
+                    SET status = ?
+                    WHERE node_id = ?
+                    """,
+                    (new_status, row["node_id"]),
+                )
 
-            if (
-                previous_status == "healthy"
-                and new_status == "unhealthy"
-            ):
+            if previous_status == "healthy" and new_status == "unhealthy":
                 connection.execute(
                     """
                     INSERT INTO events (

@@ -3,7 +3,10 @@
 import time
 from typing import Any, Callable
 
-from cloudheal_control_plane.database import finish_recovery_attempt
+from cloudheal_control_plane.database import (
+    finish_recovery_attempt,
+    update_recovery_attempt_progress,
+)
 from cloudheal_control_plane.providers.kubernetes.adapter import (
     restart_deployment,
     get_deployment_status,
@@ -31,6 +34,7 @@ def execute_recovery(
     is_rollout_in_progress_fn: Callable = is_kubernetes_rollout_in_progress,
     *,
     recovery_store: RecoveryAttemptStore,
+    record_progress_fn: Callable = update_recovery_attempt_progress,
 ) -> dict[str, Any]:
     """Delegate recovery orchestration to the CloudHeal Engine."""
 
@@ -40,6 +44,7 @@ def execute_recovery(
         restart_fn=restart_fn,
         get_status_fn=get_status_fn,
         finish_fn=finish_fn,
+        record_progress_fn=record_progress_fn,
         is_rollout_in_progress_fn=is_rollout_in_progress_fn,
         recovery_store=recovery_store,
         coordinate_recovery_fn=coordinate_recovery,

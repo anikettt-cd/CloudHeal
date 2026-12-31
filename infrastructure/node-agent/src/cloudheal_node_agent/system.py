@@ -24,7 +24,7 @@ def get_system_info() -> dict:
             usage_percent=cpu_usage,
         )
     except Exception as exc:  # noqa: BLE001
-        metric_errors["cpu"] = str(exc)
+        metric_errors["cpu"] = type(exc).__name__
 
     try:
         memory_result = psutil.virtual_memory()
@@ -34,7 +34,7 @@ def get_system_info() -> dict:
             usage_percent=memory_result.percent,
         )
     except Exception as exc:  # noqa: BLE001
-        metric_errors["memory"] = str(exc)
+        metric_errors["memory"] = type(exc).__name__
 
     try:
         disk_path = (
@@ -49,7 +49,7 @@ def get_system_info() -> dict:
             usage_percent=disk_result.percent,
         )
     except Exception as exc:  # noqa: BLE001
-        metric_errors["disk"] = str(exc)
+        metric_errors["disk"] = type(exc).__name__
 
     result = {
         "hostname": hostname,

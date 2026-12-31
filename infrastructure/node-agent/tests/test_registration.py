@@ -7,6 +7,11 @@ from cloudheal_node_agent import registration
 
 
 def test_register_with_control_plane_success(monkeypatch):
+    monkeypatch.setenv(
+        "CLOUDHEAL_NODE_TOKEN",
+        "test-node-token-0123456789-abcdefgh",
+    )
+    monkeypatch.setenv("CLOUDHEAL_ALLOW_INSECURE_HTTP", "true")
     monkeypatch.setattr(registration, "get_node_id", lambda: "node-123")
     monkeypatch.setattr(registration, "get_hostname", lambda: "test-host")
     monkeypatch.setattr(registration, "get_local_ip", lambda: "100.1.2.3")
@@ -18,12 +23,20 @@ def test_register_with_control_plane_success(monkeypatch):
 
     mock_post.assert_called_once()
     assert mock_post.call_args.args[0] == "http://example:9000/nodes/register"
+    assert mock_post.call_args.kwargs["headers"] == {
+        "Authorization": "Bearer test-node-token-0123456789-abcdefgh"
+    }
     payload = mock_post.call_args.kwargs["json"]
     assert payload["runtime_info"] == {}
     assert payload["system_info"] == {"hostname": "test-host"}
 
 
 def test_register_with_control_plane_raises_on_http_error(monkeypatch):
+    monkeypatch.setenv(
+        "CLOUDHEAL_NODE_TOKEN",
+        "test-node-token-0123456789-abcdefgh",
+    )
+    monkeypatch.setenv("CLOUDHEAL_ALLOW_INSECURE_HTTP", "true")
     monkeypatch.setattr(registration, "get_node_id", lambda: "node-123")
     monkeypatch.setattr(registration, "get_hostname", lambda: "test-host")
     monkeypatch.setattr(registration, "get_local_ip", lambda: "100.1.2.3")

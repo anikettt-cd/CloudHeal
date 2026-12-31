@@ -503,7 +503,7 @@ def finish_recovery_attempt(
 
         attempt = connection.execute(
             """
-           SELECT status, details
+           SELECT status, reason_code, details
            FROM recovery_attempts
            WHERE attempt_id = ?
             """,
@@ -516,11 +516,12 @@ def finish_recovery_attempt(
                 "reason_code": "ATTEMPT_NOT_FOUND",
             }
 
-        if attempt["status"] != "IN_PROGRESS":
+        if attempt["status"] not in {"IN_PROGRESS", "UNKNOWN"}:
             return {
                 "updated": False,
                 "reason_code": "ATTEMPT_NOT_IN_PROGRESS",
                 "status": attempt["status"],
+                "current_reason_code": attempt["reason_code"],
             }
 
         try:
@@ -537,6 +538,16 @@ def finish_recovery_attempt(
             **existing_details,
             **(details or {}),
         }
+        existing_execution = existing_details.get("execution")
+        updated_execution = (details or {}).get("execution")
+        if isinstance(existing_execution, dict) and isinstance(
+            updated_execution,
+            dict,
+        ):
+            final_details["execution"] = {
+                **existing_execution,
+                **updated_execution,
+            }
 
         connection.execute(
             """
@@ -581,6 +592,205 @@ def finish_recovery_attempt(
             "reason_code": reason_code,
             "updated_at": now,
         }
+
+
+def update_recovery_attempt_progress(
+    attempt_id: int,
+    stage: str,
+    details: dict,
+) -> dict:
+    """Persist recovery execution checkpoints in the existing JSON details."""
+    allowed_stages = {
+        "RESTART_PREPARED",
+        "RESTART_SUBMITTING",
+        "RESTART_ACCEPTED",
+    }
+    if stage not in allowed_stages:
+        raise ValueError("Unsupported recovery progress stage")
+    if not isinstance(details, dict):
+        raise ValueError("Recovery progress details must be an object")
+
+    now = datetime.now(UTC).isoformat()
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        attempt = connection.execute(
+            """
+            SELECT status, details
+            FROM recovery_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if attempt is None:
+            return {"updated": False, "reason_code": "ATTEMPT_NOT_FOUND"}
+        if attempt["status"] != "IN_PROGRESS":
+            return {
+                "updated": False,
+                "reason_code": "ATTEMPT_NOT_IN_PROGRESS",
+                "status": attempt["status"],
+            }
+
+        try:
+            current_details = json.loads(attempt["details"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            current_details = {}
+        if not isinstance(current_details, dict):
+            current_details = {}
+
+        execution = current_details.get("execution")
+        if not isinstance(execution, dict):
+            execution = {}
+        execution.update(details)
+        execution["stage"] = stage
+        current_details["execution"] = execution
+
+        connection.execute(
+            """
+            UPDATE recovery_attempts
+            SET details = ?, updated_at = ?
+            WHERE attempt_id = ?
+            """,
+            (json.dumps(current_details), now, attempt_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO events (event_type, details, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (
+                "RECOVERY_ATTEMPT_PROGRESS",
+                json.dumps({"attempt_id": attempt_id, "stage": stage}),
+                now,
+            ),
+        )
+
+        return {
+            "updated": True,
+            "attempt_id": attempt_id,
+            "stage": stage,
+            "updated_at": now,
+        }
+
+
+def resolve_uncertain_recovery_attempt(
+        attempt_id: int,
+        *,
+        reason: str,
+        actor_role: str,
+        client_ip: str | None,
+        acknowledge_possible_duplicate: bool,
+) -> dict:
+        """Explicitly close an uncertain attempt after an auditable risk decision."""
+        if not acknowledge_possible_duplicate:
+            raise ValueError("Possible duplicate execution must be acknowledged")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("A resolution reason is required")
+        if not isinstance(actor_role, str) or not actor_role.strip():
+            raise ValueError("An operator role is required")
+
+        now = datetime.now(UTC).isoformat()
+        resolution = {
+            "decision": "ACKNOWLEDGE_UNCERTAIN_OUTCOME",
+            "reason": reason.strip(),
+            "actor_role": actor_role,
+            "client_ip": client_ip,
+            "acknowledged_possible_duplicate": True,
+            "resolved_at": now,
+        }
+
+        with get_connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            attempt = connection.execute(
+                """
+                SELECT status, details
+                FROM recovery_attempts
+                WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+            if attempt is None:
+                return {"updated": False, "reason_code": "ATTEMPT_NOT_FOUND"}
+            if attempt["status"] != "UNKNOWN":
+                return {
+                    "updated": False,
+                    "reason_code": "ATTEMPT_NOT_UNCERTAIN",
+                    "status": attempt["status"],
+                }
+
+            try:
+                details = json.loads(attempt["details"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                details = {}
+            if not isinstance(details, dict):
+                details = {}
+            execution = details.get("execution")
+            if not isinstance(execution, dict):
+                execution = {}
+            restart_result = execution.get("restart_result")
+            if not isinstance(restart_result, dict):
+                restart_result = {}
+            restart_marker = execution.get("restart_marker")
+            submission_not_started = execution.get("stage") in {
+                "INITIALIZING",
+                "RESTART_PREPARED",
+            }
+            submission_confirmed = (
+                execution.get("stage") == "RESTART_ACCEPTED"
+                and restart_result.get("accepted") is True
+                and isinstance(restart_marker, str)
+                and bool(restart_marker)
+                and restart_result.get("restarted_at") == restart_marker
+            )
+            if (
+                execution.get("stage") == "RESTART_SUBMITTING"
+                or execution.get("submission_state")
+                in {"SUBMITTING", "OUTCOME_UNCERTAIN"}
+                or not (submission_not_started or submission_confirmed)
+            ):
+                return {
+                    "updated": False,
+                    "reason_code": "SUBMISSION_OUTCOME_UNRESOLVED",
+                    "status": attempt["status"],
+                }
+            details["operator_resolution"] = resolution
+
+            connection.execute(
+                """
+                UPDATE recovery_attempts
+                SET status = 'RESOLVED_UNCERTAIN',
+                    reason_code = 'OPERATOR_ACCEPTED_UNCERTAIN_OUTCOME',
+                    details = ?,
+                    updated_at = ?,
+                    finished_at = ?
+                WHERE attempt_id = ?
+                """,
+                (json.dumps(details), now, now, attempt_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO events (event_type, details, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    "RECOVERY_ATTEMPT_RESOLVED_UNCERTAIN",
+                    json.dumps(
+                        {
+                            "attempt_id": attempt_id,
+                            **resolution,
+                        }
+                    ),
+                    now,
+                ),
+            )
+
+            return {
+                "updated": True,
+                "attempt_id": attempt_id,
+                "status": "RESOLVED_UNCERTAIN",
+                "reason_code": "OPERATOR_ACCEPTED_UNCERTAIN_OUTCOME",
+                "operator_resolution": resolution,
+            }
+
 
 def get_unresolved_recovery_attempts() -> list[dict]:
     """Return recovery attempts whose outcomes need reconciliation."""
@@ -631,29 +841,36 @@ def list_incident_history(limit: int = 50) -> list[dict]:
         ).fetchall()
 
         history = []
+        incident_ids = [row["incident_id"] for row in incidents]
+        attempts_by_incident: dict[int, list[dict]] = {}
+        if incident_ids:
+            placeholders = ",".join("?" for _ in incident_ids)
+            attempt_rows = connection.execute(
+                f"""
+                SELECT attempt_id, incident_id, action, status, reason_code,
+                       details, started_at, updated_at, finished_at
+                FROM recovery_attempts
+                WHERE incident_id IN ({placeholders})
+                ORDER BY incident_id ASC, attempt_id DESC
+                """,
+                incident_ids,
+            ).fetchall()
+            for attempt_row in attempt_rows:
+                attempt = dict(attempt_row)
+                attempt["details"] = json.loads(attempt["details"] or "{}")
+                incident_id = attempt.pop("incident_id")
+                attempts_by_incident.setdefault(
+                    incident_id,
+                    [],
+                ).append(attempt)
 
         for row in incidents:
             incident = dict(row)
             incident["evidence"] = json.loads(incident["evidence"] or "{}")
-
-            attempts = connection.execute(
-                """
-                SELECT attempt_id, action, status, reason_code, details,
-                       started_at, updated_at, finished_at
-                FROM recovery_attempts
-                WHERE incident_id = ?
-                ORDER BY attempt_id DESC
-                """,
-                (incident["incident_id"],),
-            ).fetchall()
-
-            incident["recovery_attempts"] = []
-
-            for attempt_row in attempts:
-                attempt = dict(attempt_row)
-                attempt["details"] = json.loads(attempt["details"] or "{}")
-                incident["recovery_attempts"].append(attempt)
-
+            incident["recovery_attempts"] = attempts_by_incident.get(
+                incident["incident_id"],
+                [],
+            )
             history.append(incident)
 
         return history
@@ -710,9 +927,21 @@ def _recovery_claim_limits(
     max_cooldown_seconds = float(max_cooldown_seconds)
     if not math.isfinite(max_cooldown_seconds) or max_cooldown_seconds < 0:
         max_cooldown_seconds = 3600.0
-    rows = connection.execute("SELECT started_at, updated_at, finished_at FROM recovery_attempts WHERE incident_id = ?", (incident_id,)).fetchall()
-    if max_attempts and len(rows) >= max_attempts:
-        return {"claimed": False, "reason_code": "RECOVERY_ATTEMPT_LIMIT_REACHED", "attempt_count": len(rows), "max_attempts": max_attempts}
+    attempt_count = connection.execute(
+        """
+        SELECT COUNT(*) AS attempt_count
+        FROM recovery_attempts
+        WHERE incident_id = ?
+        """,
+        (incident_id,),
+    ).fetchone()["attempt_count"]
+    if max_attempts and attempt_count >= max_attempts:
+        return {
+            "claimed": False,
+            "reason_code": "RECOVERY_ATTEMPT_LIMIT_REACHED",
+            "attempt_count": attempt_count,
+            "max_attempts": max_attempts,
+        }
 
     def effective_cooldown() -> float:
         multiplier = (
@@ -720,7 +949,7 @@ def _recovery_claim_limits(
             if backoff_multiplier and backoff_multiplier > 1
             else 1.0
         )
-        attempt_exponent = max(0, len(rows) - 1)
+        attempt_exponent = max(0, attempt_count - 1)
         try:
             growth = cooldown_seconds * (
                 multiplier ** attempt_exponent
@@ -731,7 +960,15 @@ def _recovery_claim_limits(
             growth = max_cooldown_seconds
         return min(max_cooldown_seconds, max(0.0, growth))
 
-    if cooldown_seconds and rows:
+    if cooldown_seconds and attempt_count:
+        rows = connection.execute(
+            """
+            SELECT started_at, updated_at, finished_at
+            FROM recovery_attempts
+            WHERE incident_id = ?
+            """,
+            (incident_id,),
+        ).fetchall()
         timestamps = []
         invalid_timestamp_present = False
         for row in rows:

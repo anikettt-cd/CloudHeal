@@ -1,3 +1,5 @@
+import os
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +17,13 @@ from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
     _load_kubernetes_config,
     _resolve_kubeconfig_path,
     get_deployment_status,
+)
+from cloudheal_control_plane.providers.kubernetes import client as kube_client
+from cloudheal_control_plane.providers.kubernetes.adapter import (
+    restart_deployment as restart_deployment_with_marker,
+)
+from cloudheal_control_plane.providers.kubernetes.discovery import (
+    KubernetesApiError,
 )
 
 
@@ -34,6 +43,80 @@ def test_resolve_kubeconfig_preserves_multi_path_value(monkeypatch):
     monkeypatch.setenv("KUBECONFIG", "/tmp/first:/tmp/second")
 
     assert _resolve_kubeconfig_path() == "/tmp/first:/tmp/second"
+
+
+def test_mutation_identities_require_distinct_kubeconfigs(monkeypatch):
+    from kubernetes import config
+
+    monkeypatch.setenv(
+        "CLOUDHEAL_DISCOVERY_KUBECONFIG",
+        "/tmp/cloudheal-readonly",
+    )
+    monkeypatch.setenv(
+        "CLOUDHEAL_RECOVERY_KUBECONFIG",
+        "/tmp/cloudheal-readonly",
+    )
+
+    with pytest.raises(config.ConfigException):
+        kube_client.resolve_kubeconfig_path("recovery")
+
+    monkeypatch.setenv(
+        "CLOUDHEAL_RECOVERY_KUBECONFIG",
+        "/tmp/cloudheal-recovery",
+    )
+    assert (
+        kube_client.resolve_kubeconfig_path("recovery")
+        == "/tmp/cloudheal-recovery"
+    )
+
+
+def test_mutation_identity_cannot_reuse_one_file_from_multi_path_discovery(
+    monkeypatch,
+):
+    from kubernetes import config
+
+    monkeypatch.setenv(
+        "CLOUDHEAL_DISCOVERY_KUBECONFIG",
+        os.pathsep.join(("/tmp/cloudheal-readonly", "/tmp/cloudheal-extra")),
+    )
+    monkeypatch.setenv(
+        "CLOUDHEAL_RECOVERY_KUBECONFIG",
+        "/tmp/cloudheal-extra",
+    )
+
+    with pytest.raises(config.ConfigException):
+        kube_client.resolve_kubeconfig_path("recovery")
+
+
+def test_admin_identity_is_required_for_workload_mutations(monkeypatch):
+    from kubernetes import config
+
+    monkeypatch.delenv("CLOUDHEAL_ADMIN_KUBECONFIG", raising=False)
+    with pytest.raises(config.ConfigException):
+        kube_client.resolve_kubeconfig_path("admin")
+
+
+@patch(
+    "cloudheal_control_plane.providers.kubernetes.client.config."
+    "new_client_from_config"
+)
+def test_mutation_client_uses_its_separate_kubeconfig(mock_new_client, monkeypatch):
+    monkeypatch.setenv(
+        "CLOUDHEAL_DISCOVERY_KUBECONFIG",
+        "/tmp/cloudheal-readonly",
+    )
+    monkeypatch.setenv(
+        "CLOUDHEAL_RECOVERY_KUBECONFIG",
+        "/tmp/cloudheal-recovery",
+    )
+
+    result = kube_client.new_kubernetes_api_client("recovery")
+
+    assert result is mock_new_client.return_value
+    mock_new_client.assert_called_once_with(
+        config_file="/tmp/cloudheal-recovery",
+        persist_config=False,
+    )
 
 
 @patch("cloudheal_control_plane.infrastructure.kubernetes_adapter.config.load_kube_config")
@@ -78,10 +161,12 @@ def test_delete_deployment_helper_calls_kubernetes_api(mock_load, mock_apps, moc
     mock_apps.return_value.delete_namespaced_deployment.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
     mock_core.return_value.read_namespaced_service.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
 
 
@@ -133,6 +218,7 @@ def test_delete_service_helper_deletes_owned_service(mock_load, mock_core):
     mock_core.return_value.delete_namespaced_service.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
 
 
@@ -266,10 +352,12 @@ def test_delete_deployment_helper_cleans_up_owned_service(mock_load, mock_apps, 
     mock_apps.return_value.delete_namespaced_deployment.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
     mock_core.return_value.delete_namespaced_service.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
 
 
@@ -299,10 +387,12 @@ def test_delete_deployment_helper_propagates_service_deletion_failure(
     mock_apps.return_value.delete_namespaced_deployment.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
     mock_core.return_value.delete_namespaced_service.assert_called_once_with(
         name="demo-web",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
 
 
@@ -402,9 +492,13 @@ def make_pod(
     phase="Running",
     ready=True,
     restart_count=0,
+    deletion_timestamp=None,
 ):
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name),
+        metadata=SimpleNamespace(
+            name=name,
+            deletion_timestamp=deletion_timestamp,
+        ),
         spec=SimpleNamespace(node_name="test-node"),
         status=SimpleNamespace(
             phase=phase,
@@ -428,6 +522,7 @@ def make_deployment():
             ),
         ),
         status=SimpleNamespace(
+            replicas=1,
             ready_replicas=1,
             available_replicas=1,
             conditions=[
@@ -467,16 +562,115 @@ def test_healthy_deployment(mock_config, mock_apps, mock_core):
     assert result["namespace"] == "cloudheal-test"
     assert result["deployment"] == "nginx-test"
     assert result["desired_replicas"] == 1
+    assert result["replicas"] == 1
     assert result["ready_replicas"] == 1
     assert result["available_replicas"] == 1
     assert result["pods"][0]["ready"] is True
+    assert result["pods"][0]["terminating"] is False
     assert result["pods"][0]["containers"][0]["state"] == "running"
 
     mock_config.assert_called_once()
     mock_apps.return_value.read_namespaced_deployment.assert_called_once_with(
         name="nginx-test",
         namespace="cloudheal-test",
+        _request_timeout=(5, 20),
     )
+
+
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.client.CoreV1Api"
+)
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.client.AppsV1Api"
+)
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.config.load_kube_config"
+)
+def test_deployment_status_exposes_pod_deletion_timestamp(
+    mock_config,
+    mock_apps,
+    mock_core,
+):
+    deletion_timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    mock_apps.return_value.read_namespaced_deployment.return_value = (
+        make_deployment()
+    )
+    mock_core.return_value.list_namespaced_pod.return_value = SimpleNamespace(
+        items=[make_pod(deletion_timestamp=deletion_timestamp)]
+    )
+
+    result = get_deployment_status(
+        namespace="cloudheal-test",
+        name="nginx-test",
+    )
+
+    assert result["pods"][0]["terminating"] is True
+
+
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.client.CoreV1Api"
+)
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.client.AppsV1Api"
+)
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.config.load_kube_config"
+)
+def test_deployment_pod_listing_is_paginated(
+    mock_config,
+    mock_apps,
+    mock_core,
+):
+    mock_apps.return_value.read_namespaced_deployment.return_value = (
+        make_deployment()
+    )
+    mock_core.return_value.list_namespaced_pod.side_effect = [
+        SimpleNamespace(
+            items=[make_pod()],
+            metadata=SimpleNamespace(_continue="next-page"),
+        ),
+        SimpleNamespace(items=[make_pod()], metadata=SimpleNamespace(_continue="")),
+    ]
+
+    result = get_deployment_status("cloudheal-test", "nginx-test")
+
+    assert len(result["pods"]) == 2
+    pod_calls = mock_core.return_value.list_namespaced_pod.call_args_list
+    assert len(pod_calls) == 2
+    assert pod_calls[0].kwargs["limit"] == 100
+    assert pod_calls[0].kwargs["_request_timeout"] == (5, 20)
+    assert "_continue" not in pod_calls[0].kwargs
+    assert pod_calls[1].kwargs["_continue"] == "next-page"
+
+
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.client.CoreV1Api"
+)
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.client.AppsV1Api"
+)
+@patch(
+    "cloudheal_control_plane.infrastructure.kubernetes_adapter.config.load_kube_config"
+)
+def test_deployment_pod_listing_fails_closed_at_page_limit(
+    mock_config,
+    mock_apps,
+    mock_core,
+    monkeypatch,
+):
+    from cloudheal_control_plane.providers.kubernetes import discovery
+
+    monkeypatch.setattr(discovery, "MAX_KUBERNETES_LIST_PAGES", 1)
+    mock_apps.return_value.read_namespaced_deployment.return_value = (
+        make_deployment()
+    )
+    mock_core.return_value.list_namespaced_pod.return_value = SimpleNamespace(
+        items=[make_pod()],
+        metadata=SimpleNamespace(_continue="next-page"),
+    )
+
+    with pytest.raises(KubernetesApiError, match="page limit"):
+        get_deployment_status("cloudheal-test", "nginx-test")
 
 
 @patch(
@@ -610,3 +804,38 @@ def test_deployment_with_empty_selector_does_not_list_all_pods(mock_config, mock
 
     assert result["pods"] == []
     mock_core.return_value.list_namespaced_pod.assert_not_called()
+
+
+@patch(
+    "cloudheal_control_plane.providers.kubernetes.adapter.client.AppsV1Api"
+)
+@patch(
+    "cloudheal_control_plane.providers.kubernetes.adapter._load_kubernetes_config"
+)
+def test_restart_uses_the_durable_attempt_marker(mock_load, mock_apps):
+    restart_marker = "cloudheal-recovery-314"
+
+    result = restart_deployment_with_marker(
+        namespace="cloudheal-test",
+        name="nginx-test",
+        restart_marker=restart_marker,
+    )
+
+    assert result["accepted"] is True
+    assert result["restarted_at"] == restart_marker
+    mock_apps.return_value.patch_namespaced_deployment.assert_called_once_with(
+        name="nginx-test",
+        namespace="cloudheal-test",
+        body={
+            "spec": {
+                "template": {
+                    "metadata": {
+                        "annotations": {
+                            "cloudheal.io/restarted-at": restart_marker,
+                        }
+                    }
+                }
+            }
+        },
+        _request_timeout=(5, 20),
+    )

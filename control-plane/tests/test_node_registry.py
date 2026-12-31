@@ -13,6 +13,7 @@ from cloudheal_control_plane.registry import (
     heartbeat_node,
     register_node,
 )
+from auth_helpers import api_headers, node_headers
 
 
 def make_node() -> NodeRecord:
@@ -346,7 +347,7 @@ def test_different_hostnames_same_address_allowed():
 
     assert len(get_nodes()) == 2
 
-def test_register_node_conflict_returns_409():
+def test_register_node_conflict_returns_409(monkeypatch):
     from fastapi.testclient import TestClient
 
     from cloudheal_control_plane.api import app
@@ -362,14 +363,17 @@ def test_register_node_conflict_returns_409():
         runtime_info={"available": False},
     )
 
-    with TestClient(app) as client:
+    with TestClient(
+        app,
+        headers=node_headers(monkeypatch, conflicting.node_id),
+    ) as client:
         response = client.post(
             "/nodes/register",
             json=conflicting.model_dump(mode="json"),
         )
 
     assert response.status_code == 409
-    assert "already owns" in response.json()["detail"]
+    assert "owns this identity" in response.json()["detail"]
 
 
 def test_empty_runtime_info_does_not_replace_legacy_registration_value():
@@ -436,20 +440,25 @@ def test_legacy_workload_routes_are_removed():
 
     from cloudheal_control_plane.api import app
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers()) as client:
         paths = {route.path for route in app.routes}
         assert "/workloads" not in paths
         assert "/workloads/{workload_id}" not in paths
         assert "/workloads/{workload_id}/schedule" not in paths
 
 
-def test_post_register_hides_runtime_info_but_persists_legacy_metadata():
+def test_post_register_hides_runtime_info_but_persists_legacy_metadata(
+    monkeypatch,
+):
     from fastapi.testclient import TestClient
     from cloudheal_control_plane.api import app
 
     node = make_node()
 
-    with TestClient(app) as client:
+    with TestClient(
+        app,
+        headers=node_headers(monkeypatch, node.node_id),
+    ) as client:
         response = client.post(
             "/nodes/register",
             json=node.model_dump(mode="json"),
@@ -474,7 +483,7 @@ def test_get_nodes_hides_runtime_info():
     node = make_node()
     register_node(node)
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers("read-only")) as client:
         response = client.get("/nodes")
 
     assert response.status_code == 200
@@ -489,14 +498,14 @@ def test_get_node_hides_runtime_info():
     node = make_node()
     register_node(node)
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=api_headers("read-only")) as client:
         response = client.get(f"/nodes/{node.node_id}")
 
     assert response.status_code == 200
     assert response.json()["runtime_info"] == {}
 
 
-def test_heartbeat_hides_runtime_info_but_persists_metadata():
+def test_heartbeat_hides_runtime_info_but_persists_metadata(monkeypatch):
     from fastapi.testclient import TestClient
     from cloudheal_control_plane.api import app
 
@@ -508,7 +517,10 @@ def test_heartbeat_hides_runtime_info_but_persists_metadata():
         "memory_bytes": 8 * 1024**3,
     }
 
-    with TestClient(app) as client:
+    with TestClient(
+        app,
+        headers=node_headers(monkeypatch, node.node_id),
+    ) as client:
         response = client.post(
             f"/nodes/{node.node_id}/heartbeat",
             json={

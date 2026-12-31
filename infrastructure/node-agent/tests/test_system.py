@@ -86,5 +86,6 @@ def test_metric_collection_failure_does_not_prevent_other_metrics(monkeypatch):
     assert result["cpu"] is not None
     assert result["memory"] is None
     assert result["disk"] is not None
-    assert "memory" in result["metric_errors"]
+    assert result["metric_errors"]["memory"] == "RuntimeError"
+    assert "memory unavailable" not in str(result["metric_errors"])
 
