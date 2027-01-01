@@ -824,6 +824,41 @@ def get_unresolved_recovery_attempts() -> list[dict]:
     return attempts
 
 
+def get_incident_for_advice(incident_id: int) -> dict | None:
+    """Load one incident and its compact recovery history for AI advice."""
+    with get_connection() as connection:
+        connection.execute("BEGIN")
+        incident_row = connection.execute(
+            """
+            SELECT incident_id, resource_key, status, classification,
+                   first_seen, last_seen, resolved_at, evidence
+            FROM incidents
+            WHERE incident_id = ?
+            """,
+            (incident_id,),
+        ).fetchone()
+        if incident_row is None:
+            return None
+
+        attempt_rows = connection.execute(
+            """
+            SELECT attempt_id, action, status, reason_code,
+                   started_at, updated_at, finished_at
+            FROM recovery_attempts
+            WHERE incident_id = ?
+            ORDER BY attempt_id ASC
+            """,
+            (incident_id,),
+        ).fetchall()
+
+    incident = dict(incident_row)
+    incident["evidence"] = json.loads(incident["evidence"] or "{}")
+    incident["recovery_attempts"] = [
+        dict(row) for row in attempt_rows
+    ]
+    return incident
+
+
 def list_incident_history(limit: int = 50) -> list[dict]:
     """Return recent incidents with their associated recovery attempts."""
     limit = max(1, min(int(limit), 200))

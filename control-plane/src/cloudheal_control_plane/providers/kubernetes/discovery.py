@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+from datetime import datetime
 from typing import Any, Callable
 
 from kubernetes import client, config
@@ -16,6 +17,12 @@ _REAL_K8S_CLIENT = client
 KUBERNETES_REQUEST_TIMEOUT = (5, 20)
 KUBERNETES_LIST_PAGE_SIZE = 100
 MAX_KUBERNETES_LIST_PAGES = 50
+
+
+def _normalize_timestamp(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
 
 
 def _load_kubernetes_config() -> None:
@@ -172,7 +179,9 @@ def _condition_to_dict(condition):
         "status": _attr(condition, "status"),
         "reason": _attr(condition, "reason"),
         "message": _attr(condition, "message"),
-        "last_transition_time": _attr(condition, "last_transition_time"),
+        "last_transition_time": _normalize_timestamp(
+            _attr(condition, "last_transition_time")
+        ),
     }
 
 def get_kubernetes_version():
@@ -284,7 +293,9 @@ def list_namespaces():
             "status": phase,
             "phase": phase,
             "labels": _attr(metadata, "labels", {}) or {},
-            "created": _attr(metadata, "creation_timestamp"),
+            "created": _normalize_timestamp(
+                _attr(metadata, "creation_timestamp")
+            ),
             "partial": partial,
         })
 
@@ -486,9 +497,13 @@ def list_events(namespace=None):
         if reason is None or message is None:
             partial = True
 
-        last_timestamp = _attr(event, "last_timestamp")
-        event_time = _attr(event, "event_time")
-        first_timestamp = _attr(event, "first_timestamp")
+        last_timestamp = _normalize_timestamp(
+            _attr(event, "last_timestamp")
+        )
+        event_time = _normalize_timestamp(_attr(event, "event_time"))
+        first_timestamp = _normalize_timestamp(
+            _attr(event, "first_timestamp")
+        )
 
         result.append({
             "name": _attr(metadata, "name"),

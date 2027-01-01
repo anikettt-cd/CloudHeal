@@ -20,10 +20,12 @@ from cloudheal_control_plane.infrastructure.kubernetes_adapter import (
 )
 from cloudheal_control_plane.providers.kubernetes import client as kube_client
 from cloudheal_control_plane.providers.kubernetes.adapter import (
+    get_deployment_advisory_evidence,
     restart_deployment as restart_deployment_with_marker,
 )
 from cloudheal_control_plane.providers.kubernetes.discovery import (
     KubernetesApiError,
+    KubernetesTimeoutError,
 )
 
 
@@ -94,6 +96,418 @@ def test_admin_identity_is_required_for_workload_mutations(monkeypatch):
     monkeypatch.delenv("CLOUDHEAL_ADMIN_KUBECONFIG", raising=False)
     with pytest.raises(config.ConfigException):
         kube_client.resolve_kubeconfig_path("admin")
+
+
+def _deployment_objects(event_count=2):
+    deployment = SimpleNamespace(
+        metadata=SimpleNamespace(
+            name="web",
+            namespace="apps",
+            uid="deployment-uid",
+            generation=8,
+            resource_version="version-1",
+        ),
+        spec=SimpleNamespace(
+            replicas=3,
+            selector=SimpleNamespace(
+                match_labels={"app": "web"},
+                match_expressions=[],
+            ),
+        ),
+        status=SimpleNamespace(
+            observed_generation=8,
+            replicas=3,
+            ready_replicas=2,
+            available_replicas=2,
+            updated_replicas=3,
+            conditions=[],
+        ),
+    )
+    replica_sets = [
+        SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="web-rs",
+                namespace="apps",
+                uid="replicaset-uid",
+                labels={"app": "web"},
+                owner_references=[
+                    SimpleNamespace(
+                        kind="Deployment",
+                        uid="deployment-uid",
+                        controller=True,
+                    )
+                ],
+            )
+        ),
+        SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="other-rs",
+                namespace="apps",
+                uid="other-replicaset-uid",
+                labels={"app": "web"},
+                owner_references=[
+                    SimpleNamespace(
+                        kind="Deployment",
+                        uid="other-deployment-uid",
+                        controller=True,
+                    )
+                ],
+            )
+        ),
+    ]
+    pods = [
+        SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="web-pod",
+                namespace="apps",
+                uid="pod-uid",
+                deletion_timestamp=None,
+                labels={"app": "web"},
+                owner_references=[
+                    SimpleNamespace(
+                        kind="ReplicaSet",
+                        uid="replicaset-uid",
+                        controller=True,
+                    )
+                ],
+            ),
+            status=SimpleNamespace(
+                phase="Running",
+                container_statuses=[
+                    SimpleNamespace(
+                        name="web",
+                        ready=True,
+                        restart_count=1,
+                    )
+                ],
+            ),
+        ),
+        SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="web-pod",
+                namespace="apps",
+                uid="unrelated-pod-uid",
+                labels={"app": "web"},
+                owner_references=[
+                    SimpleNamespace(
+                        kind="ReplicaSet",
+                        uid="other-replicaset-uid",
+                        controller=True,
+                    )
+                ],
+            ),
+            status=SimpleNamespace(phase="Running", container_statuses=[]),
+        ),
+    ]
+    events = [
+        {
+            "namespace": "apps",
+            "type": "Warning",
+            "reason": f"Event{index}",
+            "message": f"message {index}",
+            "count": 1,
+            "timestamp": f"2027-01-01T00:00:{index:02d}Z",
+            "involved_object": {
+                "kind": "Pod",
+                "name": "web-pod",
+                "namespace": "apps",
+                "uid": "pod-uid",
+            },
+            "partial": False,
+        }
+        for index in range(event_count)
+    ]
+    events.append(
+        {
+            "namespace": "apps",
+            "type": "Warning",
+            "reason": "OldPodEvent",
+            "message": "same name, different object UID",
+            "count": 1,
+            "timestamp": "2026-12-31T23:59:59Z",
+            "involved_object": {
+                "kind": "Pod",
+                "name": "web-pod",
+                "namespace": "apps",
+                "uid": "unrelated-pod-uid",
+            },
+            "partial": False,
+        }
+    )
+    return deployment, replica_sets, pods, events
+
+
+def _run_advisory_snapshot(
+    monkeypatch,
+    events=None,
+    replica_sets=None,
+    config_roles=None,
+    api_calls=None,
+    deletion_timestamp=None,
+):
+    from cloudheal_control_plane.providers.kubernetes import adapter
+
+    deployment, default_replica_sets, pods, default_events = _deployment_objects()
+    pods[0].metadata.deletion_timestamp = deletion_timestamp
+    apps_api = SimpleNamespace(
+        read_namespaced_deployment=lambda **kwargs: (
+            api_calls.append("deployment-read")
+            if api_calls is not None
+            else None
+        )
+        or deployment,
+        list_namespaced_replica_set=lambda **kwargs: SimpleNamespace(
+            items=replica_sets or default_replica_sets,
+            metadata=SimpleNamespace(_continue=None),
+        ),
+    )
+    core_api = SimpleNamespace(
+        list_namespaced_pod=lambda **kwargs: SimpleNamespace(
+            items=pods,
+            metadata=SimpleNamespace(_continue=None),
+        )
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_load_kubernetes_config",
+        lambda role: config_roles.append(role)
+        if config_roles is not None
+        else None,
+    )
+    monkeypatch.setattr(adapter.client, "AppsV1Api", lambda: apps_api)
+    monkeypatch.setattr(adapter.client, "CoreV1Api", lambda: core_api)
+    monkeypatch.setattr(
+        adapter,
+        "list_events",
+        lambda namespace: default_events if events is None else events,
+    )
+    return get_deployment_advisory_evidence("apps", "web")
+
+
+def test_advisory_snapshot_verifies_deployment_replicaset_pod_ownership(
+    monkeypatch,
+):
+    roles = []
+    api_calls = []
+    snapshot = _run_advisory_snapshot(
+        monkeypatch,
+        config_roles=roles,
+        api_calls=api_calls,
+    )
+
+    assert roles == ["discovery"]
+    assert api_calls == ["deployment-read", "deployment-read"]
+    assert snapshot["deployment_unchanged_during_collection"] is True
+    assert snapshot["deployment"]["uid"] == "deployment-uid"
+    assert [pod["uid"] for pod in snapshot["pods"]] == ["pod-uid"]
+    assert snapshot["pods"][0]["replicaset_uid"] == "replicaset-uid"
+    assert [event["involved_object"]["uid"] for event in snapshot["events"]] == [
+        "pod-uid",
+        "pod-uid",
+    ]
+    assert snapshot["partial"] is False
+
+
+def test_advisory_pod_deletion_timestamp_is_iso_formatted(monkeypatch):
+    deletion_timestamp = datetime(2027, 1, 2, 0, 30, tzinfo=timezone.utc)
+
+    snapshot = _run_advisory_snapshot(
+        monkeypatch,
+        deletion_timestamp=deletion_timestamp,
+    )
+
+    assert snapshot["pods"][0]["deletion_timestamp"] == (
+        deletion_timestamp.isoformat()
+    )
+
+
+def test_advisory_snapshot_limits_relevant_events_and_reports_omissions(
+    monkeypatch,
+):
+    _, _, _, events = _deployment_objects(event_count=5)
+
+    snapshot = _run_advisory_snapshot(monkeypatch, events=events)
+
+    assert len(snapshot["events"]) == 3
+    assert [event["source_index"] for event in snapshot["events"]] == [0, 1, 2]
+    assert snapshot["event_selection"] == {
+        "candidate_count": 5,
+        "included_count": 3,
+        "omitted_relevant_count": 2,
+        "ambiguous_count": 0,
+    }
+    assert snapshot["partial"] is True
+    assert "event_limit" in snapshot["errors"]
+
+
+def test_advisory_snapshot_marks_failed_event_collection_partial(monkeypatch):
+    from cloudheal_control_plane.providers.kubernetes import adapter
+
+    deployment, replica_sets, pods, _ = _deployment_objects()
+    apps_api = SimpleNamespace(
+        read_namespaced_deployment=lambda **kwargs: deployment,
+        list_namespaced_replica_set=lambda **kwargs: SimpleNamespace(
+            items=replica_sets,
+            metadata=SimpleNamespace(_continue=None),
+        ),
+    )
+    core_api = SimpleNamespace(
+        list_namespaced_pod=lambda **kwargs: SimpleNamespace(
+            items=pods,
+            metadata=SimpleNamespace(_continue=None),
+        )
+    )
+    monkeypatch.setattr(adapter, "_load_kubernetes_config", lambda role: None)
+    monkeypatch.setattr(adapter.client, "AppsV1Api", lambda: apps_api)
+    monkeypatch.setattr(adapter.client, "CoreV1Api", lambda: core_api)
+    monkeypatch.setattr(
+        adapter,
+        "list_events",
+        lambda namespace: (_ for _ in ()).throw(KubernetesTimeoutError()),
+    )
+
+    snapshot = get_deployment_advisory_evidence("apps", "web")
+
+    assert snapshot["events"] == []
+    assert snapshot["partial"] is True
+    assert snapshot["errors"]["events"] == (
+        "Workload events could not be collected"
+    )
+
+
+def test_advisory_snapshot_marks_deployment_changes_during_collection(
+    monkeypatch,
+):
+    from cloudheal_control_plane.providers.kubernetes import adapter
+
+    deployment, replica_sets, pods, events = _deployment_objects()
+    changed_deployment = SimpleNamespace(
+        metadata=SimpleNamespace(
+            name="web",
+            namespace="apps",
+            uid="deployment-uid",
+            generation=9,
+            resource_version="version-2",
+        ),
+        spec=deployment.spec,
+        status=deployment.status,
+    )
+    deployment_reads = iter((deployment, changed_deployment))
+    apps_api = SimpleNamespace(
+        read_namespaced_deployment=lambda **kwargs: next(deployment_reads),
+        list_namespaced_replica_set=lambda **kwargs: SimpleNamespace(
+            items=replica_sets,
+            metadata=SimpleNamespace(_continue=None),
+        ),
+    )
+    core_api = SimpleNamespace(
+        list_namespaced_pod=lambda **kwargs: SimpleNamespace(
+            items=pods,
+            metadata=SimpleNamespace(_continue=None),
+        )
+    )
+    monkeypatch.setattr(adapter, "_load_kubernetes_config", lambda role: None)
+    monkeypatch.setattr(adapter.client, "AppsV1Api", lambda: apps_api)
+    monkeypatch.setattr(adapter.client, "CoreV1Api", lambda: core_api)
+    monkeypatch.setattr(adapter, "list_events", lambda namespace: events)
+
+    snapshot = get_deployment_advisory_evidence("apps", "web")
+
+    assert snapshot["deployment_unchanged_during_collection"] is False
+    assert snapshot["partial"] is True
+    assert snapshot["errors"]["snapshot"] == (
+        "Deployment changed during advisory evidence collection"
+    )
+
+
+def test_advisory_snapshot_does_not_match_an_event_by_name_without_uid(
+    monkeypatch,
+):
+    _, _, _, events = _deployment_objects(event_count=1)
+    events[0]["involved_object"]["uid"] = None
+
+    snapshot = _run_advisory_snapshot(monkeypatch, events=events)
+
+    assert snapshot["events"] == []
+    assert snapshot["partial"] is True
+    assert snapshot["event_selection"]["ambiguous_count"] == 1
+
+
+def test_unrelated_event_with_incomplete_identity_does_not_mark_partial(
+    monkeypatch,
+):
+    events = [
+        {
+            "namespace": "apps",
+            "type": "Normal",
+            "reason": "NodeUpdated",
+            "message": "A cluster node was updated.",
+            "count": 1,
+            "timestamp": "2027-01-01T00:00:00Z",
+            "involved_object": {
+                "kind": "Node",
+                "name": "worker-1",
+                "namespace": None,
+                "uid": None,
+            },
+            "partial": False,
+        }
+    ]
+
+    snapshot = _run_advisory_snapshot(monkeypatch, events=events)
+
+    assert snapshot["events"] == []
+    assert snapshot["event_selection"]["ambiguous_count"] == 0
+    assert snapshot["partial"] is False
+
+
+def test_potentially_relevant_event_without_uid_marks_partial(monkeypatch):
+    events = [
+        {
+            "namespace": "apps",
+            "type": "Warning",
+            "reason": "BackOff",
+            "message": "A target Pod is restarting.",
+            "count": 1,
+            "timestamp": "2027-01-01T00:00:00Z",
+            "involved_object": {
+                "kind": "Pod",
+                "name": "web-pod",
+                "namespace": None,
+                "uid": None,
+            },
+            "partial": False,
+        }
+    ]
+
+    snapshot = _run_advisory_snapshot(monkeypatch, events=events)
+
+    assert snapshot["events"] == []
+    assert snapshot["event_selection"]["ambiguous_count"] == 1
+    assert snapshot["partial"] is True
+
+
+@pytest.mark.parametrize(
+    ("field", "mismatched_value"),
+    [
+        ("kind", "ReplicaSet"),
+        ("name", "different-pod"),
+        ("namespace", "other-namespace"),
+    ],
+)
+def test_matching_uid_with_mismatched_identity_is_excluded_and_partial(
+    monkeypatch,
+    field,
+    mismatched_value,
+):
+    _, _, _, events = _deployment_objects(event_count=1)
+    events[0]["involved_object"][field] = mismatched_value
+
+    snapshot = _run_advisory_snapshot(monkeypatch, events=events)
+
+    assert snapshot["events"] == []
+    assert snapshot["event_selection"]["ambiguous_count"] == 1
+    assert snapshot["partial"] is True
 
 
 @patch(

@@ -550,6 +550,7 @@ name = "cloudheal-control-plane"
 version = "0.1.0"
 source = { editable = "control-plane" }
 dependencies = [
+    { name = "cloudheal-ai" },
     { name = "cloudheal-engine" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -565,6 +566,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cloudheal-ai", editable = "cloudheal-ai" },
     { name = "cloudheal-engine", editable = "cloudheal-engine" },
     { name = "fastapi", specifier = ">=0.142.2" },
     { name = "httpx", specifier = ">=0.28.1" },

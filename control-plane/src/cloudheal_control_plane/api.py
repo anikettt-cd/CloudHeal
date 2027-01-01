@@ -6,6 +6,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse, PlainTextResponse
+from cloudheal_ai.exceptions import (
+    CloudHealAIError,
+    ProviderConfigurationError,
+    ProviderError,
+)
 from cloudheal_control_plane.database import (
     get_connection,
     initialize_database,
@@ -26,6 +31,11 @@ from cloudheal_control_plane.providers.kubernetes.discovery import (
 )
 from cloudheal_control_plane.infrastructure.incident_detector import (
     detect_deployment_incident,
+)
+from cloudheal_control_plane.infrastructure.incident_advisor import (
+    IncidentNotFoundError,
+    ai_advisory_enabled,
+    create_incident_advisor,
 )
 from cloudheal_control_plane.infrastructure.incident_monitor import (
     incident_monitor_loop,
@@ -102,31 +112,48 @@ async def _recovery_reconciliation_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    initialize_database()
-
     background_tasks = []
-
-    background_tasks.append(
-        asyncio.create_task(
-            incident_monitor_loop(),
-            name="incident-monitor",
-        )
-    )
-
-    background_tasks.append(
-        asyncio.create_task(
-            _recovery_reconciliation_loop(),
-            name="recovery-reconciliation",
-        )
-    )
+    incident_advisor = None
 
     try:
+        try:
+            if ai_advisory_enabled():
+                incident_advisor = await create_incident_advisor()
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "AI advisory startup failed (error_type=%s)",
+                type(exc).__name__,
+            )
+            incident_advisor = None
+        app.state.incident_advisor = incident_advisor
+        initialize_database()
+
+        background_tasks.extend(
+            (
+                asyncio.create_task(
+                    incident_monitor_loop(),
+                    name="incident-monitor",
+                ),
+                asyncio.create_task(
+                    _recovery_reconciliation_loop(),
+                    name="recovery-reconciliation",
+                ),
+            )
+        )
         yield
     finally:
         for task in background_tasks:
             task.cancel()
 
         await asyncio.gather(*background_tasks, return_exceptions=True)
+        if incident_advisor is not None:
+            try:
+                await incident_advisor.aclose()
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "AI advisory shutdown failed (error_type=%s)",
+                    type(exc).__name__,
+                )
 
 app = FastAPI(
     title="CloudHeal Control Plane",
@@ -194,6 +221,42 @@ def incident_history(limit: int = 50):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid incident history limit",
+        ) from exc
+
+
+@app.post("/incidents/{incident_id}/advice", dependencies=[_admin_access])
+async def incident_advice(incident_id: int, request: Request):
+    """Run explicit, advisory-only diagnosis and planning for one incident."""
+    advisor = getattr(request.app.state, "incident_advisor", None)
+    if advisor is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI advisory is disabled or unavailable",
+        )
+
+    try:
+        return await advisor.advise(incident_id)
+    except IncidentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found",
+        ) from exc
+    except KubernetesDiscoveryError as exc:
+        raise _kubernetes_discovery_http_exception(exc) from exc
+    except ProviderConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI advisory is unavailable",
+        ) from exc
+    except ProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider request failed",
+        ) from exc
+    except CloudHealAIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI advisory could not produce a valid result",
         ) from exc
 
 

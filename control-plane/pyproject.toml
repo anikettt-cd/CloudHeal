@@ -10,6 +10,7 @@ dependencies = [
     "httpx>=0.28.1",
     "kubernetes>=37.0.1",
     "cloudheal-engine",
+    "cloudheal-ai",
 ]
 
 [project.scripts]
@@ -26,3 +27,4 @@ dev = [
 
 [tool.uv.sources]
 cloudheal-engine = { workspace = true }
+cloudheal-ai = { workspace = true }

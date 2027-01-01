@@ -7,7 +7,7 @@ rules:
     resources: ["nodes", "namespaces", "pods", "events"]
     verbs: ["get", "list"]
   - apiGroups: ["apps"]
-    resources: ["deployments"]
+    resources: ["deployments", "replicasets"]
     verbs: ["get", "list"]
   # Kubernetes version is served by the API discovery endpoint and does not
   # require an RBAC rule for a specific resource.

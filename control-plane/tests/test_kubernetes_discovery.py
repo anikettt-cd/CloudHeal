@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -132,6 +133,62 @@ def test_namespaces_pods_deployments_events(mock_version, mock_core, mock_apps, 
     assert list_events()[0]["reason"] == "BackOff"
     mock_core.return_value.list_event_for_all_namespaces.return_value = SimpleNamespace(items=[])
     assert list_events() == []
+
+
+@patch("cloudheal_control_plane.infrastructure.kubernetes_discovery._load_kubernetes_config")
+@patch("cloudheal_control_plane.infrastructure.kubernetes_discovery.client.CoreV1Api")
+def test_discovery_normalizes_datetime_timestamps(mock_core, _mock_config):
+    created = datetime(2027, 1, 2, 0, 30, tzinfo=timezone.utc)
+    first = datetime(2027, 1, 2, 0, 31, tzinfo=timezone.utc)
+    last = datetime(2027, 1, 2, 0, 32, tzinfo=timezone.utc)
+
+    namespace = NS()
+    namespace.metadata.creation_timestamp = created
+    mock_core.return_value.list_namespace.return_value = SimpleNamespace(
+        items=[namespace]
+    )
+
+    event = EVT()
+    event.first_timestamp = first
+    event.last_timestamp = last
+    event.event_time = None
+    mock_core.return_value.list_event_for_all_namespaces.return_value = (
+        SimpleNamespace(items=[event])
+    )
+
+    node = N()
+    node.status.conditions[0].last_transition_time = created
+    mock_core.return_value.list_node.return_value = SimpleNamespace(items=[node])
+
+    assert list_namespaces()[0]["created"] == created.isoformat()
+    assert list_events()[0] == {
+        "name": "e",
+        "namespace": "ns",
+        "type": "Warning",
+        "reason": "BackOff",
+        "message": "msg",
+        "count": 1,
+        "action": "a",
+        "first_timestamp": first.isoformat(),
+        "last_timestamp": last.isoformat(),
+        "event_time": None,
+        "timestamp": last.isoformat(),
+        "involved_object": {
+            "kind": "Pod",
+            "name": "p",
+            "namespace": "ns",
+            "uid": "u",
+        },
+        "source": {"component": "kubelet", "host": "node"},
+        "partial": False,
+    }
+    assert (
+        list_nodes()[0]["conditions"][0]["last_transition_time"]
+        == created.isoformat()
+    )
+
+    namespace.metadata.creation_timestamp = None
+    assert list_namespaces()[0]["created"] is None
 
 
 @patch("cloudheal_control_plane.infrastructure.kubernetes_discovery._load_kubernetes_config")
