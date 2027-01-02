@@ -2,271 +2,273 @@
 
 # ☁️ CloudHeal
 
-### Infrastructure that notices when it breaks, and proves it got better.
+### When Kubernetes breaks, CloudHeal investigates, recommends, and *proves* the fix worked.
 
-**Monitor · Detect · Recover · Verify**
+**AI-assisted diagnosis · Deterministic safety · Verified recovery**
 
-A Kubernetes-native intelligence layer for private clouds: host and workload monitoring, incident detection, safety-gated recovery coordination, and independent verification.
+CloudHeal detects failing Kubernetes workloads, gathers evidence, lets AI agents diagnose the cause and plan a fix, then hands every proposal to **deterministic safety controls and a human** before anything runs. Afterwards it checks the real cluster state to confirm recovery.
 
 <br/>
 
-![Python](https://img.shields.io/badge/Python-3.x-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Control%20Plane-009688?style=for-the-badge&logo=fastapi&logoColor=white)
-![K3s](https://img.shields.io/badge/K3s-Kubernetes-FFC61C?style=for-the-badge&logo=k3s&logoColor=black)
-![Tailscale](https://img.shields.io/badge/Tailscale-Private%20Mesh-242424?style=for-the-badge&logo=tailscale&logoColor=white)
-![SQLite](https://img.shields.io/badge/SQLite-Persistence-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
-![pytest](https://img.shields.io/badge/tests-pytest-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white)
+![Kubernetes](https://img.shields.io/badge/Kubernetes-K3s-326CE5?style=for-the-badge&logo=kubernetes&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Gemini](https://img.shields.io/badge/Gemini-LLM-8E75B2?style=for-the-badge&logo=googlegemini&logoColor=white)
+![Groq](https://img.shields.io/badge/Groq-LLM-F55036?style=for-the-badge)
 ![Status](https://img.shields.io/badge/status-active%20development-orange?style=for-the-badge)
 
 </div>
 
 ---
 
-## ⚡ The Idea in 30 Seconds
+## 💡 The Core Idea
 
-Kubernetes is excellent at replacing failed pods. But when a node drops off the network, operators still need answers:
+> **AI reasons. Deterministic code decides. Humans approve. Verification proves it.**
 
-> *What failed? Why? Was it safe to act? **Did recovery actually work?***
+Letting an LLM touch production infrastructure is risky. CloudHeal's answer is to split the job cleanly:
 
-**CloudHeal answers those questions.** It does not compete with Kubernetes. It extends it with infrastructure-independent monitoring, incident management, safety policies, and verification.
-
-| Kubernetes handles | CloudHeal adds |
-|---|---|
-| Scheduling & pod lifecycle | Physical-host visibility through Node Agents |
-| Deployment reconciliation & replicas | Incident detection, classification & durable history |
-| Service discovery & networking | Policy and safety evaluation before any action |
-| Native workload replacement | **Independent verification that recovery really succeeded** |
-
-> **Architecture principle:** Kubernetes remains the authoritative orchestration system. CloudHeal never rebuilds the scheduler, reconciliation loop, or replica management.
+| Layer | Job | Can it change the cluster? |
+|---|---|---|
+| 🧠 **AI agents** | Diagnose the incident, propose a remediation | ❌ Never |
+| 🛡️ **Safety controls** | Validate the target, enforce policy and approval | ✅ Only through the recovery system |
+| 👤 **Human** | Approve the proposed action | ✅ Decision only |
+| ⚙️ **Recovery executor** | Run the approved action, track attempts | ✅ Bounded and audited |
+| ✔️ **Verifier** | Check real Kubernetes state afterwards | ❌ Read-only |
 
 ---
 
-## ✨ Highlights
+## 🔄 How It Works
 
-- 🫀 **Node Agents** report CPU, memory, disk, OS, runtime and network info, plus heartbeats, from physical hosts (including Windows)
-- ☸️ **Kubernetes discovery** of nodes, namespaces, pods, deployments and services, with safe partial-failure handling
-- 🚨 **Incident detection & persistence** backed by SQLite
-- 🛡️ **Deterministic safety gate**: recovery targets are validated and actions authorized before anything runs
-- ✅ **Independent verification**: a successful API call is not proof the app is healthy
-- 🔬 **Separated health signals**: host connected, K3s joined, node Ready, node validated and workload healthy are never collapsed into one status
-- 🧠 **AI is optional**: the system works fully with no LLM available
-- 🔒 **Automatic recovery is OFF by default**
+```mermaid
+flowchart TD
+    A[Monitor configured workloads] --> B{Unhealthy?}
+    B -- no --> A
+    B -- yes --> C[Create incident + collect evidence]
+    C --> D[Diagnosis Agent: likely root cause]
+    D --> E[Recovery Planning Agent: proposal or no action]
+    E --> F{Deterministic safety validation}
+    F -- rejected --> G[Logged, no action]
+    F -- valid --> H{Human approval}
+    H -- declined --> G
+    H -- approved --> I[Recovery executor]
+    I --> J[Verify real Kubernetes rollout state]
+    J -- healthy --> K[Incident resolved]
+    J -- not healthy --> L[Failure recorded]
+```
+
+If evidence is **incomplete, contradictory or insufficient**, CloudHeal fails safely: it recommends *no action* rather than guessing.
+
+---
+
+## ✨ Features
+
+### 🔭 Kubernetes Monitoring
+- Watches configured workloads and collects Deployment, ReplicaSet, Pod and event data
+- Detects unavailable replicas, unhealthy Pods and crash loops
+- Opens, updates and resolves incidents with persisted history
+
+### 🧠 Two Specialised AI Agents
+- **Diagnosis Agent:** reads incident context and evidence, returns a structured root-cause diagnosis with confidence and supporting evidence
+- **Recovery Planning Agent:** proposes a supported action (currently a Deployment restart) or explicitly recommends **no action**, with rationale, safety considerations and evidence references
+- Provider-neutral design with **Groq** and **Google Gemini** adapters, so no local GPU is needed
+
+### 🛡️ Safety That Doesn't Depend on the Model
+- Every proposal is validated against policy, target and execution constraints
+- Approval requirements are enforced in code, not in a prompt
+- Unsupported or unsafe actions are rejected
+- **Automatic recovery is disabled by default**
+
+### 🔁 Recovery You Can Trust
+- Persists execution *intent* before acting
+- Tracks each attempt, and never blindly repeats an ambiguous operation
+- Verifies the actual rollout and Pod health instead of assuming success
+- Keeps a full recovery history
+
+### 🖥️ Lightweight Node Agents
+Separately deployable agents report machine identity, heartbeats and system information to the Control Plane, with no need to run the Control Plane everywhere.
 
 ---
 
 ## 🏗️ Architecture
 
 ```mermaid
-flowchart TD
-    A[Physical Hosts] --> B[CloudHeal Node Agents]
-    B -- heartbeats + host telemetry --> C[CloudHeal Control Plane]
-    K[Kubernetes API] -- discovery --> C
-    C --> D[Health Monitoring]
-    D --> E[Incident Detection]
-    E --> F[Incident Classification]
-    F --> G{Safety / Policy Gate}
-    G -- approved --> H[Recovery Coordination]
-    G -- blocked --> I[Logged and surfaced]
-    H --> J[Kubernetes / Provider]
-    J --> L[Independent Verification]
-    L --> C
+flowchart LR
+    Admin["Operator"]
+    Agents["Node Agents"]
+    CP["Control Plane - FastAPI"]
+    Engine["CloudHeal Engine"]
+    AI["CloudHeal AI - Diagnosis + Planning agents"]
+    Safety["Safety and recovery layer"]
+    DB[("SQLite")]
+    K8s["Kubernetes / K3s"]
+    LLM["Groq / Gemini"]
+
+    Admin -->|"authenticated API"| CP
+    Agents -->|"identity, heartbeat"| CP
+    CP --> Engine
+    CP --> AI
+    AI --> LLM
+    AI -->|"advisory proposals only"| Safety
+    Engine --> Safety
+    Safety -->|"approved actions"| K8s
+    Engine -->|"read health state"| K8s
+    CP --> DB
 ```
 
-### Three layers, clear responsibilities
-
-<table>
-<tr>
-<td width="33%" valign="top">
-
-#### 🧭 Control Plane
-*Python · FastAPI · SQLite*
-
-- Node registration & validation
-- Heartbeat processing
-- Kubernetes integration & discovery
-- Workload inspection
-- Incident detection & persistence
-- Recovery coordination & verification
-- Background monitoring
-
-</td>
-<td width="33%" valign="top">
-
-#### 🤖 Node Agent
-*Python · cross-platform*
-
-- Host identity
-- CPU, memory & disk info
-- OS & runtime discovery
-- Network & Tailscale address discovery
-- Registration & heartbeats
-
-*Reports the physical host. It does not join the machine to Kubernetes.*
-
-</td>
-<td width="33%" valign="top">
-
-#### ☸️ Kubernetes / K3s
-*The orchestration foundation*
-
-- Container lifecycle
-- Pod scheduling
-- Deployment reconciliation
-- Replica management
-- Service networking
-- Workload replacement & rescheduling
-
-</td>
-</tr>
-</table>
-
-### 🔬 Five signals, never one
-
-A machine can be registered with CloudHeal without joining Kubernetes, and a Kubernetes node can exist without a CloudHeal agent. So CloudHeal tracks them separately:
-
-| Signal | Meaning |
+| Component | Responsibility |
 |---|---|
-| CloudHeal Node Agent connected | The physical machine can talk to CloudHeal |
-| K3s Agent connected | The machine's Kubernetes environment joined the cluster |
-| Kubernetes Node `Ready` | Kubernetes considers the node healthy |
-| CloudHeal node validated | CloudHeal's additional checks passed |
-| Workload healthy | The application passed its health checks |
+| **Control Plane** | FastAPI service: platform APIs, node coordination, incident and recovery state, Kubernetes access, AI coordination, authentication and authorization |
+| **CloudHeal Engine** | Deterministic core: monitors workloads, detects failures, evaluates recovery policy, coordinates and verifies recovery |
+| **CloudHeal AI** | Advisory reasoning layer with the Diagnosis and Recovery Planning agents. Performs no Kubernetes operations |
+| **Safety and Recovery layer** | Validates proposals, applies policy and approval, drives the existing recovery executor |
+| **Node Agent** | Small independent service on connected machines |
+| **Database** | SQLite for incidents, nodes and recovery records (`CLOUDHEAL_DB_PATH`) |
 
 ---
 
-## 🧪 The Test Bed: A Real Three-Laptop Private Cloud
+## 🔐 Security & Reliability
 
-CloudHeal is built and tested on a **real multi-machine K3s cluster connected over Tailscale**, not a single-box simulation.
+- 🔑 Role-based API authentication and authorization
+- 🪪 Separate, per-node Node Agent tokens
+- 📏 Request body size limits and authentication throttling
+- 🔒 Secure transport enforcement and trusted reverse-proxy validation for remote access
+- 🗝️ **Separate Kubernetes credentials** for discovery, recovery and administration
+- 👁️ Read-only discovery permissions
+- 🧾 Evidence-aware AI diagnosis and planning
+- ⏱️ Bounded operations and timeouts
+- 🙋 Human approval requirements
+- 🚫 AI agents get **no** Kubernetes access and can't execute operations
 
-| Machine | Role | Environment |
-|---|---|---|
-| 🍎 MacBook | K3s server + CloudHeal Control Plane | macOS, K3s in a Multipass Ubuntu VM |
-| 🪟 Windows laptop 1 | Kubernetes worker | Ubuntu on WSL2 |
-| 🪟 Windows laptop 2 (Lenovo) | Kubernetes worker | Ubuntu on WSL2 |
+---
 
-The three-machine topology is configured and both workers have joined the cluster. Coordinated three-device validation is the current focus.
+## 🧰 Tech Stack
 
-### 🎬 Demonstrated: Kubernetes-native worker failover
+| Category | Technologies |
+|---|---|
+| Language | Python 3.11+ |
+| Backend | FastAPI, Uvicorn |
+| Validation | Pydantic |
+| AI | Groq, Google Gemini (Diagnosis Agent, Recovery Planning Agent) |
+| Infrastructure | Kubernetes, K3s, Kubernetes Python client |
+| Database | SQLite |
+| Packaging | uv workspace |
+| Containers | Docker, Docker Compose |
+| Testing | pytest |
 
-A video-streaming website runs inside the cluster, exposed privately through **Traefik** over Tailscale.
+---
+
+## 📦 Project Structure
 
 ```text
- 1. Website deployed on the worker (nginx, ConfigMap + Deployment + Service + Ingress)
- 2. Website reachable over the private network
- 3. Worker's K3s agent stopped  ->  simulated node failure
- 4. Kubernetes marks the node NotReady
- 5. Kubernetes creates a replacement Pod on the Mac node
- 6. Service endpoint updates automatically
- 7. curl returns HTTP/1.1 200 OK
+CloudHeal/
+├── cloudheal-ai/            # AI agents: diagnosis, planning, LLM providers
+├── cloudheal-engine/        # Deterministic detection, policy, recovery
+├── control-plane/           # FastAPI service, security, persistence, K8s providers
+├── infrastructure/
+│   ├── node-agent/          # Independently deployable host agent
+│   └── kubernetes-rbac/     # Read-only discovery RBAC manifests
+├── Dockerfile
+├── compose.yaml
+└── pyproject.toml
 ```
 
-> **Honest by design:** Kubernetes performed the replacement. CloudHeal automatic recovery was disabled during this test. CloudHeal's own incident detection and persistence for this failure are the next items being verified, because CloudHeal never claims credit for a recovery Kubernetes performed on its own.
-
 ---
 
-## 🛡️ Safety Principles
+## ⚙️ Configuration
 
-1. **Kubernetes-native.** Use the Kubernetes API; never reinvent orchestration.
-2. **Infrastructure-independent.** K3s is the first target, but standard Kubernetes interfaces are preferred over K3s-specific behavior.
-3. **Deterministic safety before AI autonomy.** AI must never bypass policy, target validation or authorization.
-4. **Observation and mutation stay separate.** Read-only discovery, workload mutation and incident recovery are distinct paths.
-5. **Verify, don't assume.** An incident resolves only after verification succeeds.
-6. **Evidence over demos.** Production readiness is established by evidence, not by successful demonstrations.
-
-**GKE** serves as CloudHeal's primary operational reference for node health, auto-repair, failure detection, workload protection and auditability, adapted to private-cloud realities.
-
----
-
-## ✅ Validation Status
-
-| Area | Status |
+| Variable | Purpose |
 |---|---|
-| Kubernetes discovery safety (empty-selector guard) | ✅ Tested |
-| Partial discovery with per-category errors | ✅ Tested |
-| Windows Node Agent portability | ✅ Tested |
-| Automated suites (previously reported) | ✅ Control Plane 157 · Node Agent 14 · E2E 9 |
-| Live Deployment + Service lifecycle on K3s | ✅ Passed |
-| Windows host registered with CloudHeal | ✅ Passed |
-| Windows WSL2 worker joined K3s | ✅ Passed |
-| Kubernetes-native failover + HTTP 200 | ✅ Demonstrated |
-| Three-device coordinated validation | 🚧 In progress |
-| CloudHeal incident detection & persistence on live failure | 🔎 Being verified |
-| Cross-node Pod networking on all workers | 📋 Pending |
-| CloudHeal manual & automatic recovery | 📋 Pending (auto disabled) |
-| Least-privilege Kubernetes access | 📋 Pending |
-| Production readiness | ⛔ Not yet established |
+| `CLOUDHEAL_API_TOKENS` | Control Plane API authentication |
+| `CLOUDHEAL_NODE_TOKENS` | Node Agent authentication |
+| `CLOUDHEAL_DB_PATH` | SQLite database location |
+| `CLOUDHEAL_AI_ENABLED` | Turn the AI advisory on or off |
+| `CLOUDHEAL_AUTO_RECOVERY_ENABLED` | Keep off unless you mean it |
+| `CLOUDHEAL_DISCOVERY_KUBECONFIG` | Read-only Kubernetes discovery credentials |
+| `GROQ_API_KEY` / `GEMINI_API_KEY` | LLM provider keys |
 
----
-
-## 🗺️ Roadmap
-
-| Phase | Focus | Status |
-|---|---|---|
-| 1 | Control Plane & Node Agent foundations | ✅ Done |
-| 2 | Kubernetes integration & workload lifecycle | ✅ Done |
-| 3 | Repeatability & E2E testing | ✅ Complete |
-| 4 | Kubernetes-backed private-cloud foundation | 🚧 In progress |
-| 5 | Incident & recovery validation | ⏭️ Next |
-| 6 | Multi-laptop private cloud | 🚧 Onboarded, validation pending |
-| 7 | Node Agent integration | 🚧 Partially validated |
-| 8 | Least-privilege Kubernetes security (RBAC) | 📋 Planned |
-| 9 | Recovery safety & failure-mode testing | 📋 Planned |
-| 10 | Control Plane operational reliability | 📋 Planned |
-| 11 | Production readiness | 📋 Planned |
-| 12 | AI-assisted incident diagnosis | 🔮 Deferred |
-| 13 | Multi-provider infrastructure support | 🔮 Deferred |
-
----
-
-## 🛠️ Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Language | Python |
-| API | FastAPI / Starlette |
-| Orchestration | Kubernetes (K3s), Kubernetes Python client |
-| Runtime | containerd |
-| Ingress | Traefik |
-| Persistence | SQLite |
-| Networking | Tailscale |
-| Dev environment | macOS, Multipass, WSL2 |
-| Testing & tooling | pytest, uv, Git, GitHub |
+> ⚠️ **Never commit API keys, tokens or kubeconfigs.** Supply secrets through environment variables or a secret manager.
 
 ---
 
 ## 🚀 Getting Started
 
+**Prerequisites:** Python 3.11+, [uv](https://docs.astral.sh/uv/), a Kubernetes or K3s environment, discovery credentials, and API keys for any AI provider you enable.
+
 ```bash
 git clone https://github.com/anikettt-cd/CloudHeal.git
 cd CloudHeal
+uv sync --frozen
 
-uv sync          # install the environment
-uv run pytest    # run the tests
+# start the Control Plane (after setting your environment variables)
+uv run --package cloudheal-control-plane cloudheal-control-plane
+
+# run the tests
+uv run --package cloudheal-control-plane pytest control-plane/tests/
 ```
 
-Point a Node Agent at a Control Plane with:
+The AI package and the Engine have their own test suites.
 
-```bash
-export CLOUDHEAL_CONTROL_PLANE_URL="http://<control-plane-tailscale-ip>:9000"
-uv run --package cloudheal-node-agent cloudheal-node-agent
-```
+### 🐳 Docker
 
-Useful Control Plane settings:
+An initial Docker setup is included:
 
-| Variable | Purpose |
-|---|---|
-| `CLOUDHEAL_DB_PATH` | SQLite database location |
-| `CLOUDHEAL_MONITOR_TARGETS` | Workloads to monitor, e.g. `namespace/deployment` |
-| `CLOUDHEAL_MONITOR_INTERVAL_SECONDS` | Monitoring interval |
-| `CLOUDHEAL_AUTO_RECOVERY_ENABLED` | Keep `false` unless you explicitly intend otherwise |
+- Multi-stage build with locked **uv** dependency installation
+- Non-root runtime user
+- Persistent SQLite volume
+- Readiness health check
+- Docker Compose configuration
 
-> A complete standalone deployment guide is still in progress.
+The Node Agent stays independently deployable and is not bundled in this image.
+
+> Container runtime validation and production deployment are still in progress.
 
 ---
 
-## 🔮 Where This Is Going
+## 📍 Status
 
-Not just restarting failed workloads, but infrastructure that can **understand** failures, **coordinate** safe recovery, and **verify** that services returned to health: advanced observability, incident correlation, policy-driven recovery, node lifecycle management, provider adapters, and optional AI-assisted diagnosis, all subordinate to deterministic safeguards.
+| Component | Status |
+|---|---|
+| Control Plane API | ✅ Implemented |
+| Node Agent registration and heartbeat | ✅ Implemented |
+| Kubernetes workload monitoring | ✅ Implemented |
+| Incident detection and persistence | ✅ Implemented |
+| Recovery orchestration and verification | ✅ Implemented |
+| AI diagnosis and remediation planning | ✅ Implemented |
+| Groq and Gemini providers | ✅ Implemented |
+| Evidence-aware AI advisory API | ✅ Integrated, manually tested |
+| Deterministic safety controls | ✅ Implemented |
+| Backend Docker configuration | 🟡 Committed, runtime validation pending |
+| React dashboard | 🚧 Planned |
+| Permanent cloud deployment | 🚧 Planned |
+| Full end-to-end validation | 🚧 Pending |
+
+Development has included unit, integration and manual Kubernetes testing.
+
+---
+
+## 🗺️ Roadmap
+
+1. 🐳 Finish backend containerization and runtime validation
+2. 🖥️ Build the React monitoring dashboard
+3. 🔗 Connect the dashboard to the Control Plane APIs
+4. ☁️ Provision permanent cloud infrastructure
+5. 🔒 Deploy with secure networking and persistent storage
+6. 🧪 Run comprehensive end-to-end tests
+7. 🎬 Finalize documentation and a demo
+
+---
+
+## 🧭 Design Philosophy
+
+- **AI assists. Deterministic systems control.**
+- **Evidence before recommendations.**
+- **Human approval for controlled recovery.**
+- **Verify recovery. Never assume it.**
+- **Least-privilege infrastructure access.**
+- **Modular, independently deployable components.**
+
+The goal isn't to automate Kubernetes operations blindly. It's to build infrastructure that can *reason* about failures while keeping recovery safe, controlled and verifiable.
 
 ---
 
@@ -280,8 +282,6 @@ Not just restarting failed workloads, but infrastructure that can **understand**
 
 <div align="center">
 
-**CloudHeal: Building Infrastructure That Can Recover.**
-
-<sub>Designed for resilience · Built around Kubernetes · Evolving toward intelligent infrastructure operations</sub>
+**CloudHeal: Intelligent Monitoring. Evidence-Based Diagnosis. Safe Recovery.**
 
 </div>
