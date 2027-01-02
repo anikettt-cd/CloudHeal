@@ -5,123 +5,83 @@ import json
 import math
 from datetime import UTC, datetime
 
+from cloudheal_control_plane.database_admin import (
+    acquire_database_lock,
+    initialize_database as apply_database_migrations,
+    release_database_lock,
+    verify_database,
+)
+
 
 DEFAULT_DB_PATH = Path.home() / ".cloudheal" / "cloudheal.db"
 DB_PATH = Path(os.environ.get("CLOUDHEAL_DB_PATH", DEFAULT_DB_PATH))
 
 
+class _LockedConnection(sqlite3.Connection):
+    def __init__(self, *args, lock_fd: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lock_fd = lock_fd
+
+    def close(self) -> None:
+        if self._lock_fd is not None:
+            lock_fd = self._lock_fd
+            self._lock_fd = None
+            try:
+                super().close()
+            finally:
+                release_database_lock(lock_fd)
+            return
+        super().close()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def get_connection() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    connection = sqlite3.connect(
-        DB_PATH,
-        timeout=10.0,
-    )
+    lock_fd = acquire_database_lock(DB_PATH, exclusive=False)
+    try:
+        connection = sqlite3.connect(
+            DB_PATH,
+            timeout=10.0,
+            factory=lambda *args, **kwargs: _LockedConnection(
+                *args,
+                lock_fd=lock_fd,
+                **kwargs,
+            ),
+        )
+    except Exception:
+        release_database_lock(lock_fd)
+        raise
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 10000")
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+    except Exception:
+        connection.close()
+        raise
 
     return connection
 
 
 def initialize_database() -> None:
-    with get_connection() as connection:
-        connection.execute("PRAGMA journal_mode = WAL")
+    apply_database_migrations(DB_PATH)
 
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS workloads (
-                workload_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                image TEXT NOT NULL,
-                desired_state TEXT NOT NULL,
-                actual_state TEXT NOT NULL,
-                node_id TEXT,
-                cpu_limit REAL NOT NULL,
-                memory_limit_mb INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
 
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS nodes (
-                node_id TEXT PRIMARY KEY,
-                hostname TEXT NOT NULL,
-                address TEXT NOT NULL,
-                status TEXT NOT NULL,
-                last_seen TEXT,
-                system_info TEXT NOT NULL DEFAULT '{}',
-                runtime_info TEXT NOT NULL DEFAULT '{}'
-            )
-            """
-        )
+def check_database() -> None:
+    verify_database(DB_PATH)
 
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_type TEXT NOT NULL,
-                workload_id TEXT,
-                node_id TEXT,
-                details TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS incidents (
-                incident_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                resource_key TEXT NOT NULL,
-                status TEXT NOT NULL,
-                classification TEXT NOT NULL,
-                first_seen TEXT NOT NULL,
-                last_seen TEXT NOT NULL,
-                resolved_at TEXT,
-                evidence TEXT NOT NULL DEFAULT '{}'
-            )
-            """
-        )
 
-        # Allow at most one open incident for each Kubernetes resource.
-        connection.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS
-            idx_one_open_incident_per_resource
-            ON incidents(resource_key)
-            WHERE status = 'OPEN'
-            """
-        )
+def acquire_database_usage_lock() -> int:
+    return acquire_database_lock(DB_PATH, exclusive=False)
 
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS recovery_attempts (
-                attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                incident_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                status TEXT NOT NULL,
-                reason_code TEXT,
-                details TEXT NOT NULL DEFAULT '{}',
-                started_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                finished_at TEXT,
-                FOREIGN KEY (incident_id)
-                    REFERENCES incidents(incident_id)
-            )
-            """
-        )
 
-        connection.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS
-            idx_one_active_recovery_per_incident
-            ON recovery_attempts(incident_id)
-            WHERE status IN ('IN_PROGRESS', 'UNKNOWN')
-            """
-        )
+def release_database_usage_lock(lock_fd: int) -> None:
+    release_database_lock(lock_fd)
+
 
 def record_event(
     event_type: str,

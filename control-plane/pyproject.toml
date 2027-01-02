@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 cloudheal-control-plane = "cloudheal_control_plane.main:main"
+cloudheal-db = "cloudheal_control_plane.database_admin:main"
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]

@@ -12,9 +12,11 @@ from cloudheal_ai.exceptions import (
     ProviderError,
 )
 from cloudheal_control_plane.database import (
+    acquire_database_usage_lock,
+    check_database,
     get_connection,
-    initialize_database,
     list_incident_history,
+    release_database_usage_lock,
     resolve_uncertain_recovery_attempt,
 )
 from kubernetes.client.rest import ApiException
@@ -114,6 +116,7 @@ async def _recovery_reconciliation_loop() -> None:
 async def lifespan(app: FastAPI):
     background_tasks = []
     incident_advisor = None
+    database_lock_fd = None
 
     try:
         try:
@@ -126,7 +129,8 @@ async def lifespan(app: FastAPI):
             )
             incident_advisor = None
         app.state.incident_advisor = incident_advisor
-        initialize_database()
+        database_lock_fd = acquire_database_usage_lock()
+        check_database()
 
         background_tasks.extend(
             (
@@ -154,6 +158,8 @@ async def lifespan(app: FastAPI):
                     "AI advisory shutdown failed (error_type=%s)",
                     type(exc).__name__,
                 )
+        if database_lock_fd is not None:
+            release_database_usage_lock(database_lock_fd)
 
 app = FastAPI(
     title="CloudHeal Control Plane",
